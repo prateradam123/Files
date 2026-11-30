@@ -1,0 +1,2346 @@
+@@@ SKILL-BUNDLE PART 5 of 5 @@@
+# Part 5 of 5 of the test-stage-credit skill. Save as test-stage-credit-part-05-of-05.txt. Do not edit.
+    Given a customer
+    When the customer orders 2 of a new product
+    Then the order is placed for 2 of that product
+
+  Scenario: A caller with no token is turned away
+    When someone orders without a token
+    Then they are turned away
+
+  Scenario: An order that does not exist cannot be found
+    When someone looks up an order that does not exist
+    Then nothing is found
+```
+
+`features/e2e/order_lifecycle.feature`. One order, followed through four actions:
+
+```gherkin
+Feature: An order through its life
+
+  Scenario: A customer places an order, checks it, then cancels it
+    Given a customer
+    When the customer orders 2 of a new product
+    Then the order is placed for 2 of that product
+    When the customer looks up the order
+    Then it shows 2 of that product as "PLACED"
+    When the customer cancels the order
+    Then the order is cancelled
+    When the customer looks up the order
+    Then it shows 2 of that product as "CANCELLED"
+```
+
+The journey reuses the acceptance scenarios' step classes. Shared steps are fine; a shared scenario is not.
+
+`OrderSteps.java`, part of it:
+
+```java
+public class OrderSteps {
+
+    private final OrdersClient app;
+    private final ScenarioContext context;
+    private final Cleanup cleanup;
+    private final TestEnvironment env;
+
+    public OrderSteps(OrdersClient app, ScenarioContext context, Cleanup cleanup, TestEnvironment env) {
+        this.app = app;
+        this.context = context;
+        this.cleanup = cleanup;
+        this.env = env;
+    }
+
+    @When("the customer orders {int} of a new product")
+    public void ordersANewProduct(int quantity) {
+        String sku = Unique.name("WIDGET");
+        context.remember("the product", sku);
+        Response answer = app.post("/orders", Map.of("customerRef", env.data("customer"), "sku", sku, "quantity", quantity));
+        if (answer.statusCode() == 201) {
+            String id = answer.path("id");
+            context.remember("the order", id);
+            cleanup.afterwards("order " + id, () -> app.delete("/orders/{id}", id).then().statusCode(204));
+        }
+    }
+
+    @When("the customer cancels the order")
+    public void cancels() {
+        app.postAction("/orders/{id}/cancel", context.id("the order"));
+    }
+
+    @Then("it shows {int} of that product as {string}")
+    public void shows(int quantity, String status) {
+        context.last().then().statusCode(200)
+                .body("id", equalTo(context.id("the order")))
+                .body("sku", equalTo(context.id("the product")))
+                .body("quantity", equalTo(quantity))
+                .body("status", equalTo(status));
+    }
+}
+```
+
+Notes on the example:
+
+- The module has its own `pom.xml` and is not listed in the app's `<modules>`, so the normal build never runs it.
+- Dependencies, all test scope: `cucumber-java`, `cucumber-picocontainer`, `cucumber-junit-platform-engine`, `junit-platform-suite`, `rest-assured`, `jackson-databind`, `assertj-core`, `awaitility`. Import `cucumber-bom` for the Cucumber versions and the Spring Boot BOM for the rest; the shipped `pom.xml` has them.
+- Point the acceptance upload at `target/cucumber-reports/acceptance.xml` and the e2e upload at `target/cucumber-reports/e2e.xml`.
+- A feature file outside the two folders never runs. Check for stray feature files before opening the PR.
+- Reuse step wording across features within an app. Before writing a new step, check whether an existing one already says it. Cucumber ignores the Given, When or Then keyword when matching, so a When and a Then must not share wording, and a fixed sentence such as "the order is placed" must not also match a pattern such as "the order is {word}". In step text, `/` means "or" and `(...)` marks optional text; `{int}`, `{bigdecimal}`, `{word}` and `{string}` are built in.
+- `PolicySteps.java` in the harness is an example of a Given step that creates data in another service; copy its shape, then delete or rename it.
+
+The Jenkins job and the Spinnaker trigger are covered in `pipeline-wiring.md`.
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=scripts/classify_repo.py bytes=11729 sha256=64210d8032e4ee76ad2ca04d68146c7f1a51bbccc951816860f5a0470f576658 final_newline=yes @@@
+#!/usr/bin/env python3
+"""Work out what kind of repo each one is, and how it is deployed.
+
+Usage:
+    python3 classify_repo.py <repo-path> [<repo-path> ...]
+
+Prints a JSON list with one entry per repo:
+
+    type      service      a long-running app, such as a Spring Boot service in a container
+              lambda       a function deployed to AWS Lambda
+              library      code that is published and used by other repos, not deployed by itself
+              infra        infrastructure definitions only (Terraform, CloudFormation, Helm)
+              non-code     documentation, configuration or assets, with nothing to build
+              unknown      none of the above could be told apart; a person should decide
+    deploy    spinnaker, jenkins, none, or unknown: who appears to deploy it
+    evidence  what in the repo led to that answer
+
+This judges from file names and text patterns. It is a first pass: a person confirms the result,
+and anything marked unknown, before the campaign relies on it. A Spinnaker pipeline that exists only
+in the Spinnaker UI leaves no trace in the repo, so "deploy: unknown" is common for services.
+"""
+import signal
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # exit quietly when piped into head
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+SKIP_DIRS = {".git", "target", "build", "node_modules", ".gradle", ".idea", "out", "bin", ".terraform", "dist"}
+CODE_EXT = {".java", ".kt", ".groovy", ".scala", ".py", ".js", ".ts", ".go", ".cs", ".rb"}
+JVM_EXT = {".java", ".kt", ".groovy", ".scala"}
+BUILD_FILES = {"pom.xml", "build.gradle", "build.gradle.kts"}
+
+LAMBDA_CODE = re.compile(r"com\.amazonaws\.services\.lambda\.runtime|\bRequestHandler\s*<|\bRequestStreamHandler\b"
+                         r"|SpringBootRequestHandler|FunctionInvoker")
+LAMBDA_BUILD = re.compile(r"aws-lambda-java-core|aws-lambda-java-events|spring-cloud-function-adapter-aws"
+                          r"|aws-serverless-java-container")
+LAMBDA_TEMPLATE = re.compile(r"AWS::Serverless::Function|AWS::Lambda::Function")
+SAM_TEMPLATE = re.compile(r"AWS::Serverless::Function")
+LAMBDA_TF = re.compile(r'resource\s+"aws_lambda_function"')
+ECS_TF = re.compile(r'resource\s+"aws_ecs_(service|task_definition)"')
+SPRING_APP = re.compile(r"@SpringBootApplication\b")
+MAIN_METHOD = re.compile(r"public\s+static\s+void\s+main\s*\(")
+JENKINS_DEPLOY = re.compile(r"sam\s+deploy|aws\s+lambda\s+(update-function-code|publish-version|update-alias)"
+                            r"|serverless\s+deploy|sls\s+deploy|terraform\s+apply|cdk\s+deploy"
+                            r"|aws\s+ecs\s+update-service|aws\s+cloudformation\s+deploy"
+                            r"|kubectl\s+(apply|set\s+image|rollout|replace|patch|create)|helm\s+(upgrade|install)"
+                            r"|argocd\s+(app\s+)?(sync|set|create)", re.I)
+# The README says Spinnaker deploys it: a phrase such as "deployed by/through/via Spinnaker", with no negation before it.
+README_SPINNAKER = re.compile(
+    r"\b(?:deployed|deploys?|deployments?|released|releases?|promoted|delivered)\s+(?:[\w-]+\s+){0,5}?(?:by|through|via|with|using|in|on)\s+(?:the\s+)?spinnaker\b"
+    r"|\bspinnaker\s+(?:pipelines?\s+)?(?:deploys|releases|promotes)\b", re.I)
+NEGATION = re.compile(r"\b(not|never|no|none|without|cannot|can't|isn't|aren't|wasn't|weren't|doesn't|don't|didn't|"
+                      r"no\s+longer|used\s+to|formerly|previously|instead\s+of|off|stopped|ceased|migrated|moved)\b|n't\b", re.I)
+JENKINS_IMAGE = re.compile(r"docker\s+(build|push)|\becr\b|jib", re.I)
+PUBLISHES = re.compile(r"<distributionManagement>|maven-publish|publishing\s*\{|nexus|artifactory", re.I)
+
+
+def read(path, limit=400_000):
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")[:limit]
+    except OSError:
+        return ""
+
+
+def readme_text(repo):
+    for name in ("README.md", "README", "README.txt", "readme.md"):
+        path = Path(repo) / name
+        if path.is_file():
+            return path.read_text(errors="replace")[:20000]
+    return ""
+
+
+def readme_says_spinnaker_deploys(text):
+    """True if a sentence says Spinnaker deploys the app, and nothing in it before the phrase denies that."""
+    for match in README_SPINNAKER.finditer(text):
+        sentence_start = max(text.rfind(c, 0, match.start()) for c in ".!?\n;") + 1
+        if not NEGATION.search(text[sentence_start:match.end()]):
+            return True
+    return False
+
+
+def classify(repo):
+    repo = Path(repo).resolve()
+    result = {"repo": repo.name, "path": str(repo)}
+    if not repo.is_dir():
+        result.update({"type": "unknown", "deploy": "unknown", "evidence": ["not a directory"]})
+        return result
+
+    code_files, jvm_main, tf_files, cfn_templates, helm_charts = 0, 0, 0, 0, 0
+    spring_app = main_method = lambda_code = lambda_build = lambda_template = lambda_tf = ecs_tf = False
+    sam_template = False
+    dockerfile = spinnaker = serverless_yml = publishes = False
+    jenkins_text, build_files, other_files = "", [], 0
+
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for name in filenames:
+            path = Path(dirpath) / name
+            rel = path.relative_to(repo)
+            lower = name.lower()
+            suffix = path.suffix.lower()
+            if name in BUILD_FILES:
+                build_files.append(str(rel))
+                text = read(path)
+                lambda_build = lambda_build or bool(LAMBDA_BUILD.search(text))
+                publishes = publishes or bool(PUBLISHES.search(text))
+            elif name.startswith("Jenkinsfile") or lower.endswith(".jenkinsfile"):
+                jenkins_text += "\n" + read(path)
+            elif lower == "dockerfile" or lower.startswith("dockerfile."):
+                dockerfile = True
+            elif lower == "dinghyfile" or "spinnaker" in str(rel).lower():
+                spinnaker = True
+            elif lower in ("serverless.yml", "serverless.yaml"):
+                serverless_yml = True
+            elif lower == "chart.yaml":
+                helm_charts += 1
+            elif suffix == ".tf":
+                tf_files += 1
+                text = read(path)
+                lambda_tf = lambda_tf or bool(LAMBDA_TF.search(text))
+                ecs_tf = ecs_tf or bool(ECS_TF.search(text))
+            elif suffix in (".yaml", ".yml", ".json") and suffix != ".json" or lower in ("template.json",):
+                text = read(path, 100_000)
+                if "AWSTemplateFormatVersion" in text or "AWS::Serverless" in text:
+                    cfn_templates += 1
+                    lambda_template = lambda_template or bool(LAMBDA_TEMPLATE.search(text))
+                    sam_template = sam_template or bool(SAM_TEMPLATE.search(text))
+            elif suffix in CODE_EXT:
+                code_files += 1
+                parts = rel.parts
+                is_main = "src" in parts and "main" in parts
+                if suffix in JVM_EXT and is_main:
+                    jvm_main += 1
+                    text = read(path, 60_000)
+                    spring_app = spring_app or bool(SPRING_APP.search(text))
+                    main_method = main_method or bool(MAIN_METHOD.search(text))
+                    lambda_code = lambda_code or bool(LAMBDA_CODE.search(text))
+            else:
+                other_files += 1
+
+    evidence = []
+    # Handler code or a SAM/serverless template says "this is a Lambda" even beside a Spring class. A Lambda
+    # library in the build file, or Terraform that defines a function somewhere in the repo, does not.
+    strong_lambda = lambda_code or sam_template or serverless_yml
+    weak_lambda = lambda_build or lambda_template or lambda_tf
+    spring_like = spring_app or (dockerfile and jvm_main)
+    is_lambda = strong_lambda or (weak_lambda and not spring_like)
+    iac = tf_files + cfn_templates + helm_charts
+    if code_files == 0 and iac == 0:
+        kind = "non-code"
+        evidence.append(f"no source code and no infrastructure definitions ({other_files} other files)")
+    elif code_files == 0:
+        kind = "infra"
+        evidence.append(f"infrastructure definitions only: {tf_files} Terraform files, "
+                        f"{cfn_templates} CloudFormation templates, {helm_charts} Helm charts")
+    elif is_lambda:
+        kind = "lambda"
+        for flag, text in ((lambda_code, "a Lambda handler class in the main source"),
+                           (lambda_build, "an AWS Lambda dependency in the build file"),
+                           (lambda_template, "a SAM or CloudFormation template that defines a function"),
+                           (lambda_tf, "Terraform that defines aws_lambda_function"),
+                           (serverless_yml, "a serverless.yml")):
+            if flag:
+                evidence.append(text)
+    elif spring_like:
+        kind = "service"
+        if weak_lambda:
+            evidence.append("also mentions AWS Lambda (build dependency, template or Terraform) but has no handler class "
+                            "or SAM template, so it is treated as a service: check")
+        if spring_app:
+            evidence.append("a @SpringBootApplication class")
+        if dockerfile:
+            evidence.append("a Dockerfile")
+        if ecs_tf:
+            evidence.append("Terraform that defines an ECS service or task")
+    elif jvm_main and build_files and not main_method:
+        kind = "library"
+        evidence.append("JVM source and a build file, with no application entry point and nothing that deploys it")
+        if publishes:
+            evidence.append("the build publishes an artifact")
+    else:
+        kind = "unknown"
+        evidence.append(f"{code_files} source files, but none of the patterns for a service, a Lambda or a library matched")
+
+    root = Path(result["path"])
+    if kind == "unknown" and not list(root.glob("**/src/main/java")) and list(root.glob("**/src/test/**/*.feature")):
+        kind = "test-automation"
+        evidence.append("test code and feature files only, with no application code: a repo of automation tests")
+    if kind == "unknown" and list(Path(result["path"]).glob("vars/*.groovy")):
+        kind = "infra"
+        evidence.append("a Jenkins shared library (vars/*.groovy): build tooling, not an app")
+
+    jenkins_deploys = bool(JENKINS_DEPLOY.search(jenkins_text))
+    if kind in ("non-code", "infra", "test-automation"):
+        deploy = "none"
+    elif kind == "library":
+        deploy = "none"
+        evidence.append("published, not deployed")
+    elif spinnaker:
+        deploy = "spinnaker"
+        evidence.append("Spinnaker pipeline files in the repo")
+    elif jenkins_deploys:
+        deploy = "jenkins"
+        evidence.append("the Jenkinsfile runs a deploy command")
+    elif kind == "service" and readme_says_spinnaker_deploys(readme_text(repo)):
+        deploy = "spinnaker"
+        evidence.append("the README says Spinnaker deploys it; the pipeline itself is not in the repo")
+    else:
+        deploy = "unknown"
+        if kind == "service" and JENKINS_IMAGE.search(jenkins_text):
+            evidence.append("the Jenkinsfile builds an image and does not deploy; a Spinnaker pipeline may exist only in the UI")
+        elif not jenkins_text:
+            evidence.append("no Jenkinsfile in the repo")
+
+    result.update({"type": kind, "deploy": deploy, "evidence": evidence})
+    return result
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0 if len(sys.argv) > 1 else 2)
+    json.dump([classify(repo) for repo in sys.argv[1:]], sys.stdout, indent=2)
+    sys.stdout.write("\n")
+
+
+if __name__ == "__main__":
+    main()
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=scripts/find_inflight.py bytes=13155 sha256=e5c3bd3b2005b6deb12ddec1be6be2d0efc052b10068b8aebb2120506d879e36 final_newline=yes @@@
+#!/usr/bin/env python3
+"""Find work already in flight in a repo: branches not yet merged that touch a test stage.
+
+Usage:
+    python3 find_inflight.py <repo-path> [<repo-path> ...] [--days 30]
+
+Run it on an up-to-date clone (it runs `git fetch` first unless --no-fetch is given, or the clone
+has no remote). For each branch that is not merged into the default branch, on the remote or only
+in this clone, it looks at which files the branch changes and reports the stages those files
+belong to, who last committed, and how long ago.
+
+Prints a JSON list with one entry per repo. A branch is "active" if its last commit is within
+--days. "where" says whether the branch is on the remote or only local, and "own" is true for a
+branch this skill made (its name starts with test-credit/). Whether a branch has an open pull request
+is not known from git: check Bitbucket for the branches listed here.
+
+Only changes under test paths count towards a stage: src/test, src/<anything>Test (for example
+src/e2eTest), and test modules such as acceptance-tests. Pipeline and build files count wherever
+they are. A branch whose name mentions tests is listed even when no file points to a stage.
+
+A branch is treated as merged, and left out, when the default branch already contains it, or when
+`git cherry` shows that every one of its commits has an identical patch on the default branch.
+A squash merge or a rebased and edited merge has no identical patches, so such a branch can still
+be listed after it was merged: check Bitbucket before treating a listed branch as live work.
+A branch git cannot read (for example one with no common history) is listed with its own "error"
+field, and the other branches are still reported. In a shallow clone the results are partial, and
+"warnings" says so.
+
+Exits 1 if any repo could not be read, with the reason in that repo's "error". A per-branch "error"
+does not change the exit status.
+"""
+import signal
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # exit quietly when piped into head
+import argparse
+import json
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+# Which stage a changed file points to. First match wins, so the specific ones come first.
+# The test stages apply only to test paths (see is_test_path); pipeline and build files count anywhere.
+# "Pact" is matched as a word or a capitalised part of a name (ConsumerPactTest), never inside Impact or Compact.
+PATH_RULES = [
+    ("e2e", re.compile(r"(^|/)features/e2e/|(^|/)e2e(-tests)?/|E2e|EndToEnd", re.I)),
+    ("acceptance", re.compile(r"(^|/)acceptance(-tests)?/|(^|/)features/acceptance/|Acceptance", re.I)),
+    ("contract", re.compile(r"(?:^|[^A-Za-z])[Pp]acts?(?![A-Za-z])|Pact(?![a-z])|(?i:(^|/)contracts?/|Contract(Test|IT|Verifier))")),
+    ("component", re.compile(r"(^|/)features/component/|(^|/)component/|Component(Test|IT|Steps)|RunComponentIT"
+                             r"|testsupport/(FakeHttpService|InMemoryDatabase)", re.I)),
+    ("pipeline", re.compile(r"(^|/)Jenkinsfile[^/]*$|\.jenkinsfile$|(^|/)dinghyfile|spinnaker", re.I)),
+    ("build", re.compile(r"(^|/)(pom\.xml|build\.gradle(\.kts)?|settings\.gradle(\.kts)?)$")),
+    ("unit", re.compile(r"(^|/)src/test/.*(Test|Tests|Spec)\.(java|kt|groovy)$")),
+]
+STAGE_WORDS = re.compile(r"true-?cd|test-?sight|component|contract|pact|acceptance|e2e|end-to-end|cucumber", re.I)
+TEST_STAGES = ("unit", "component", "contract", "acceptance", "e2e")
+
+
+PATH_RULES_BY_NAME = dict(PATH_RULES)
+TEST_STAGE_RULES = [(stage, rule) for stage, rule in PATH_RULES if stage in TEST_STAGES]
+NON_TEST_STAGE_RULES = [(stage, rule) for stage, rule in PATH_RULES if stage not in TEST_STAGES]
+SOURCE_ONLY = (".java", ".kt")
+MERGED_CHECK = ("A branch is left out as merged when the default branch contains it, or when git cherry finds an identical "
+                "patch on the default branch for every one of its commits. A squash merge leaves no identical patch, so a "
+                "squash-merged branch can still be listed: check Bitbucket for a merged pull request.")
+
+
+def is_test_path(path):
+    """True for src/test, src/<name>Test (e2eTest, integrationTest), and test modules such as acceptance-tests.
+    Never for src/main."""
+    parts = path.split("/")
+    module_is_test = lambda names: any(re.search(r"(^|[-_.])tests?$", part, re.I) for part in names)
+    if "src" in parts[:-1]:
+        i = parts.index("src")
+        if i + 1 >= len(parts) - 1:
+            return False
+        source_set = parts[i + 1]
+        if source_set == "main":
+            return False
+        return source_set.lower().startswith("test") or bool(re.search(r"tests?$", source_set, re.I)) or module_is_test(parts[:i])
+    return module_is_test(parts[:-1])
+
+
+def stage_of(path):
+    """The stage a changed file belongs to, or None."""
+    if is_test_path(path):
+        for stage, rule in TEST_STAGE_RULES:
+            if rule.search(path):
+                return stage
+    for stage, rule in NON_TEST_STAGE_RULES:
+        if stage == "pipeline" and path.endswith(SOURCE_ONLY):
+            continue
+        if rule.search(path):
+            return stage
+    return None
+STAGE_IN_PIPELINE = {"unit": r"\bunit\b", "component": r"\bcomponent", "contract": r"\b(contract|pact)",
+                     "acceptance": r"\bacceptance", "e2e": r"\b(e2e|end[-_ ]to[-_ ]end)"}
+
+
+def git(repo, *args, check=True):
+    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    if check and done.returncode != 0:
+        raise RuntimeError(done.stderr.strip() or f"git {' '.join(args)} failed")
+    return done.stdout.strip()
+
+
+def default_branch(repo):
+    head = git(repo, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", check=False)
+    if head:
+        return head.replace("refs/remotes/", "")
+    for name in ("origin/main", "origin/master", "origin/develop", "main", "master", "develop"):
+        if git(repo, "rev-parse", "--verify", "--quiet", name, check=False):
+            return name
+    raise RuntimeError("cannot tell which branch is the default: no main, master or develop, and origin/HEAD is not set")
+
+
+def scan(repo, days, fetch, own_pattern):
+    repo = Path(repo).resolve()
+    result = {"repo": repo.name, "path": str(repo), "merged_check": MERGED_CHECK}
+    warnings = []
+    try:
+        if not repo.is_dir() or git(repo, "rev-parse", "--git-dir", check=False) == "":
+            raise RuntimeError("not a git repository")
+        has_remote = "origin" in git(repo, "remote", check=False).split()
+        result["remote"] = "origin" if has_remote else "none: only this clone's own branches can be seen"
+        if fetch and has_remote:
+            git(repo, "fetch", "--prune", "--quiet", "origin")
+        if git(repo, "rev-parse", "--is-shallow-repository", check=False) == "true":
+            warnings.append("this is a shallow clone: history is cut off, so merged branches can look unmerged and "
+                            "changed files can be wrong. Run `git fetch --unshallow` and run this again.")
+        base = default_branch(repo)
+        result["default_branch"] = base
+        base_short = base.replace("origin/", "", 1)
+        now = datetime.now(timezone.utc)
+        branches = []
+        fmt = "--format=%(refname:short)\t%(committerdate:iso8601-strict)\t%(authorname)\t%(objectname)"
+        remote_refs = git(repo, "for-each-ref", "refs/remotes/origin", fmt).splitlines() if has_remote else []
+        on_remote = {line.split("\t")[0].replace("origin/", "", 1): line.split("\t")[3] for line in remote_refs}
+        # Local branches count too: unpushed work, including this skill's own, is still in flight.
+        local_refs = [line for line in git(repo, "for-each-ref", "refs/heads", fmt).splitlines()
+                      if on_remote.get(line.split("\t")[0]) != line.split("\t")[3]]
+        for line in remote_refs + local_refs:
+            name, when, author, _commit = line.split("\t")
+            is_local = line in local_refs
+            short = name if is_local else name.replace("origin/", "", 1)
+            if short == base_short or name in ("origin/HEAD", "origin") or name.endswith("/HEAD"):
+                continue
+            entry = {"branch": short, "last_commit": when[:10]}
+            try:
+                # Already merged into the default branch: nothing in flight.
+                if subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", name, base]).returncode == 0:
+                    continue
+                # Every commit has an identical patch on the default branch (cherry-picked, rebased): merged too.
+                # git cherry marks a commit "-" when base has its patch and "+" when it does not.
+                cherry = git(repo, "cherry", base, name, check=False).splitlines()
+                if cherry and all(c.startswith("-") for c in cherry):
+                    continue
+                files = [f for f in git(repo, "diff", "--name-only", f"{base}...{name}").splitlines() if f]
+                touched = {}
+                for path in files:
+                    stage = stage_of(path)
+                    if stage:
+                        touched[stage] = touched.get(stage, 0) + 1
+                stages = [s for s in TEST_STAGES if s in touched]
+                # A branch that only adds reporting touches no test file. Read what it adds to the pipeline.
+                reporting = []
+                if "pipeline" in touched:
+                    pipeline_files = [f for f in files if stage_of(f) == "pipeline"]
+                    # Only lines that look like reporting: an upload, a publish, or a test type being named.
+                    added = "\n".join(line[1:] for line in git(repo, "diff", f"{base}...{name}", "--", *pipeline_files).splitlines()
+                                      if line.startswith("+") and not line.startswith("+++")
+                                      and re.search(r"upload|publish|test.?type|pact.?broker|can-i-deploy", line, re.I))
+                    reporting = [s for s in TEST_STAGES if re.search(STAGE_IN_PIPELINE[s], added, re.I)]
+                    stages = [s for s in TEST_STAGES if s in stages or s in reporting]
+                named_for_tests = bool(STAGE_WORDS.search(name))
+                if not stages and not named_for_tests and "pipeline" not in touched:
+                    continue  # an ordinary feature branch
+                age = (now - datetime.fromisoformat(when)).days
+                entry.update({
+                    "where": "local only, not pushed" if is_local and short not in on_remote
+                             else "local, ahead of or different from the remote" if is_local else "remote",
+                    "own": bool(own_pattern.search(short)),
+                    "age_days": age,
+                    "active": age <= days,
+                    "last_author": author,
+                    "stages": stages,
+                    "reporting_added_for": reporting,
+                    "also_touches": sorted(k for k in touched if k not in TEST_STAGES),
+                    "files_changed": len(files),
+                    "named_for_tests": named_for_tests,
+                })
+            except (RuntimeError, OSError, ValueError) as error:
+                # One unreadable branch (no common history, a bad ref) must not hide the others.
+                entry.update({"where": "unknown", "own": bool(own_pattern.search(short)), "age_days": 10 ** 6, "active": False,
+                              "stages": [], "error": str(error)[:300]})
+                try:
+                    age = (now - datetime.fromisoformat(when)).days
+                    entry.update({"age_days": age, "active": age <= days})
+                except ValueError:
+                    pass
+            branches.append(entry)
+        branches.sort(key=lambda b: b["age_days"])
+        result["branches"] = branches
+        result["stages_in_flight"] = sorted({s for b in branches if b["active"] for s in b["stages"]})
+    except (RuntimeError, OSError, ValueError) as error:
+        result["error"] = str(error)
+    if warnings:
+        result["warnings"] = warnings
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("repos", nargs="+")
+    parser.add_argument("--days", type=int, default=30, help="a branch is active if committed to within this many days")
+    parser.add_argument("--no-fetch", action="store_true", help="do not run git fetch first")
+    parser.add_argument("--own-pattern", default=r"^test-credit/",
+                        help="regular expression for the names of branches this skill made; change it when the "
+                             "team's own branch naming is used, for example '^feature/ABC-\\d+-\\d+-'")
+    args = parser.parse_args()
+    results = [scan(repo, args.days, not args.no_fetch, re.compile(args.own_pattern)) for repo in args.repos]
+    json.dump(results, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    if any("error" in result for result in results):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=scripts/harness_drift.py bytes=15095 sha256=b059f55172842aa3a3829d33fdaaab65d50452fe09b5e95ed093acc733605565 final_newline=yes @@@
+#!/usr/bin/env python3
+# test-credit harness v2
+"""Report how far a repository's copy of the harness (component and post-deploy) has drifted from the skill's current one.
+
+For each repository path given, finds the files that are copies of shipped harness files (same file name, or a
+renamed class that still carries the stamp) and says, per file, whether it differs from the skill's copy beyond
+the lines marked ADAPT and the package line. Prints JSON; changes nothing.
+
+    harness_drift.py REPO [REPO ...] [--skill-dir DIR] [--fail-on-drift]
+
+A copy is recognised by the stamp "test-credit harness vN" in its first lines, or, for a copy made before stamps
+existed, by being a shipped file name inside a Maven module that has a RunAcceptanceTest.java or RunE2eTest.java.
+Files whose first lines say "ADAPT: this whole file" (the environment files) are adapted by design and never
+reported as differing. Imports and the glue string that name the harness package are compared after the
+package is replaced by a placeholder, and a class renamed after the app (AppClient to ClaimsClient) is compared
+under its shipped name.
+
+Statuses: same; differs (code changed: look at the diff); comments-differ (only comments differ, usually a newer
+skill copy: not drift); older-variant (javax in place of jakarta and the lines the shipped file marks OLDER swapped,
+as on Spring Boot 2.7: not drift); adapted-by-design (Dependencies.java, README.md, environment files). Where the
+skill ships two files of one name (SqsDependency.java and boot2/SqsDependency.java), the copy is compared with the
+one it is most like.
+"""
+import argparse
+import signal
+import difflib
+import json
+import os
+import re
+import sys
+
+STAMP = re.compile(r"test-credit harness v(\d+)")
+PACKAGE = re.compile(r"^\s*package\s+([\w.]+)\s*;")
+SKIP_DIRS = {".git", "target", "node_modules", "build", ".gradle", ".idea"}
+TEXT_SUFFIXES = (".java", ".xml", ".properties", ".feature", ".md")
+RETIRED = {"Api.java": "replaced by support/AppClient, ServiceClient and TestEnvironment",
+           "SendsOnceRequestFactory.java": "replaced by REST Assured in the component AppClient"}
+NOT_REQUIRED_AREAS = {"component-optional", "build"}
+PER_APP = {"Dependencies.java", "README.md"}
+# Files every app with that part installed must have; the rest (a database manager, S3, examples) are left out
+# when the app does not need them, as the recipe says.
+REQUIRED = {"RunComponentIT.java", "ComponentTestConfiguration.java", "Dependencies.java", "AppClient.java",
+            "ScenarioContext.java", "TheAppsOwnSettings.java", "Dependency.java",
+            "RunAcceptanceTest.java", "RunE2eTest.java", "TestEnvironment.java", "RunGate.java", "Cleanup.java",
+            "Unique.java", "Http.java", "pom.xml"}   # a list of this app's own dependencies: different in every app by design
+EXAMPLES = {"PolicySteps.java", "smoke.feature"}
+
+
+def area(rel):
+    """The part of the starter code a shipped file belongs to: its first folder."""
+    return rel.split(os.sep)[0]
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def stamp_of(text):
+    for line in text.splitlines()[:5]:
+        m = STAMP.search(line)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def walk(root):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for name in sorted(filenames):
+            if name.endswith(TEXT_SUFFIXES):
+                yield os.path.join(dirpath, name)
+
+
+def package_root(text):
+    """The harness package of a Java file: its own package without a trailing .support or .steps."""
+    for line in text.splitlines():
+        m = PACKAGE.match(line)
+        if m:
+            pkg = m.group(1)
+            return re.sub(r"\.(support|steps)$", "", pkg)
+    return None
+
+
+def normalise(text, root, renames):
+    """The lines that count when comparing: ADAPT lines and the package line dropped, harness package masked."""
+    keep = []
+    # The properties list in ComponentTestConfiguration is this app's own by design.
+    text = re.sub(r",\s*properties\s*=\s*\{.*?\}\s*\)", ")", text, flags=re.S)
+    for line in text.splitlines():
+        if "ADAPT" in line or PACKAGE.match(line) or STAMP.search(line) or line.startswith("import "):
+            continue
+        if root:
+            line = line.replace(root, "<PKG>")
+        for theirs, ours in renames.items():
+            line = re.sub(r"\b%s\b" % re.escape(theirs), ours, line)
+            lower = lambda s: s[:1].lower() + s[1:]
+            line = re.sub(r"\b%s\b" % re.escape(lower(theirs)), lower(ours), line)   # its bean method and fields
+        keep.append(line.rstrip())
+    return keep
+
+
+def load_shipped(skill_dir):
+    shipped = {}
+    for path in walk(skill_dir):
+        text = read(path)
+        if text is None:
+            continue
+        name = os.path.basename(path)
+        shipped.setdefault(name, []).append({"path": path, "rel": os.path.relpath(path, skill_dir), "text": text,
+                                             "stamp": stamp_of(text)})
+    return shipped
+
+
+def module_roots(repo):
+    """Directories with a pom.xml and a RunAcceptanceTest.java or RunE2eTest.java below them."""
+    roots = []
+    for path in walk(repo):
+        if os.path.basename(path) in ("RunAcceptanceTest.java", "RunE2eTest.java"):
+            d = os.path.dirname(path)
+            while d.startswith(repo) and d != os.path.dirname(repo):
+                if os.path.exists(os.path.join(d, "pom.xml")):
+                    if d not in roots:
+                        roots.append(d)
+                    break
+                d = os.path.dirname(d)
+    return roots
+
+
+def component_dirs(repo):
+    """Folders holding a copy of the component harness: the folder of each ComponentTestConfiguration.java."""
+    return sorted({os.path.dirname(p) for p in walk(repo) if os.path.basename(p) == "ComponentTestConfiguration.java"})
+
+
+def pick(candidates, path, areas=None, text=None):
+    """Of several shipped files with one name, the one from the same part of the starter code (the component AppClient
+    is not the post-deploy AppClient), and then the one in a folder of the same name (the two smoke.feature files).
+    Where several still fit (SqsDependency.java and boot2/SqsDependency.java), the one most like the repo's copy."""
+    if areas:
+        candidates = [c for c in candidates if area(c["rel"]) in areas] or []
+    parent = os.path.basename(os.path.dirname(path))
+    java = path.endswith(".java") or path.endswith("pom.xml")   # their folders are named after the app; the rest keep theirs
+    fits = [c for c in candidates if java or os.path.basename(os.path.dirname(c["path"])) == parent]
+    if len(fits) > 1 and text is not None:
+        fits.sort(key=lambda c: -difflib.SequenceMatcher(None, text, c["text"], autojunk=False).ratio())
+    return fits[0] if fits else None
+
+
+def find_renames(repo_files, shipped):
+    """Stamped Java files with a name the skill does not ship, matched to the most similar shipped file in the same folder kind."""
+    renames = {}
+    for path, text in repo_files:
+        name = os.path.basename(path)
+        if name in shipped or not name.endswith(".java") or stamp_of(text) is None:
+            continue
+        folder = os.path.basename(os.path.dirname(path))
+        best, best_ratio = None, 0.0
+        for sname, entries in shipped.items():
+            for e in entries:
+                if not sname.endswith(".java") or os.path.basename(os.path.dirname(e["path"])) != folder:
+                    continue
+                ratio = difflib.SequenceMatcher(None, text, e["text"], autojunk=False).quick_ratio()
+                if ratio > best_ratio:
+                    best, best_ratio = sname, ratio
+        if best and best_ratio > 0.7:
+            renames[name[:-5]] = best[:-5]
+    return renames
+
+
+def compare(path, text, entry, renames):
+    root = package_root(text)
+    ours = normalise(entry["text"], package_root(entry["text"]), {})
+    theirs = normalise(text, root, renames)
+    if "ADAPT: this whole file" in "\n".join(text.splitlines()[:8]) or os.path.basename(path) in PER_APP:
+        return "adapted-by-design", []
+    if ours == theirs:
+        return "same", []
+    diff = [d for d in difflib.unified_diff(ours, theirs, "skill", "repo", n=0, lineterm="")
+            if not d.startswith(("---", "+++", "@@"))]
+    if code_only(ours) == code_only(theirs):
+        return "comments-differ", diff[:20]
+    if older_variant(ours, theirs):
+        return "older-variant", diff[:20]
+    return "differs", diff[:20]
+
+
+def code_only(lines):
+    """The lines with comments removed: a newer skill copy that only rewords comments is not drift."""
+    out = []
+    in_block = False
+    for line in lines:
+        s = line.strip()
+        if in_block:
+            if "*/" in s:
+                in_block = False
+            continue
+        if s.startswith("/*") and "*/" not in s:
+            in_block = True
+            continue
+        s = re.sub(r"/\*.*?\*/", "", s)
+        s = re.sub(r"\s//.*$", "", s) if not s.startswith("//") else ""
+        if s.startswith("*") or s.startswith("#") or not s.strip():
+            continue
+        out.append(s.strip())
+    return out
+
+
+def older_variant(ours, theirs):
+    """True if the repo's copy is the file's variant for an older Spring Boot: javax in place of jakarta, and every
+    other changed code line one the shipped file marks OLDER."""
+    javax = lambda lines: [l.replace("jakarta.", "javax.") for l in lines]
+    ours_code, theirs_code = code_only(javax(ours)), code_only(javax(theirs))
+    marked = {re.sub(r"\s//.*$", "", re.sub(r"/\*.*?\*/", "", l)).strip() for l in javax(ours) if "OLDER" in l}
+    removed = added = 0
+    for d in difflib.unified_diff(ours_code, theirs_code, n=0, lineterm=""):
+        if d.startswith(("---", "+++", "@@")):
+            continue
+        if d.startswith("+"):
+            added += 1
+        elif d[1:].strip() in marked:
+            removed += 1
+        else:
+            return False
+    return removed > 0 and added == removed   # each marked line swapped for its older form, nothing added
+
+
+def scan(repo, shipped, current):
+    repo = os.path.abspath(repo)
+    result = {"repo": repo, "stamps_found": [], "current": current, "files": [], "retired": [], "missing": []}
+    if not os.path.isdir(repo):
+        result["error"] = "not a directory"
+        return result
+    roots = module_roots(repo)
+    components = component_dirs(repo)
+    repo_files = []
+    for path in walk(repo):
+        text = read(path)
+        if text is not None:
+            repo_files.append((path, text))
+    renames = find_renames(repo_files, shipped)
+    result["renamed_classes"] = renames
+    stamps = set()
+    for path, text in repo_files:
+        name = os.path.basename(path)
+        stamp = stamp_of(text)
+        in_post_deploy = any(path.startswith(r + os.sep) for r in roots)
+        in_component = any(path.startswith(d + os.sep) for d in components)
+        in_module = in_post_deploy or in_component
+        areas = {"acceptance-tests"} if in_post_deploy else {"component", "component-optional"} if in_component else None
+        if name in RETIRED and in_module:
+            result["retired"].append({"path": os.path.relpath(path, repo), "why": RETIRED[name]})
+            continue
+        stem = name[:-5] if name.endswith(".java") else None
+        shipped_name = renames.get(stem, stem) + ".java" if stem in renames else name
+        if shipped_name not in shipped or not (stamp is not None or in_module):
+            continue
+        entry = pick(shipped[shipped_name], path, areas, text)
+        if entry is None:
+            continue
+        if stamp is not None:
+            stamps.add(stamp)
+        status, diff = compare(path, text, entry, renames)
+        item = {"path": os.path.relpath(path, repo), "shipped": entry["rel"], "stamp": stamp,
+                "status": status}
+        if stamp is not None and stamp != current:
+            item["stale_stamp"] = True
+        if diff:
+            item["diff"] = diff
+        result["files"].append(item)
+    if result["files"]:
+        seen = {f["shipped"] for f in result["files"]}
+        everything = {e["rel"] for entries in shipped.values() for e in entries}
+        # Missing only counts in a part of the starter code this repo has installed (the post-deploy module, the
+        # component files), and never for optional stand-ins, build examples or example step classes.
+        installed = {area(rel) for rel in seen}
+        result["missing"] = sorted(rel for rel in everything - seen
+                                   if area(rel) in installed and area(rel) not in NOT_REQUIRED_AREAS
+                                   and os.path.basename(rel) in REQUIRED)
+    result["stamps_found"] = sorted(stamps)
+    result["stamp"] = (max(stamps) if stamps else None)
+    result["summary"] = {"files": len(result["files"]),
+                         "differs": sum(1 for f in result["files"] if f["status"] == "differs"),
+                         "no_stamp": sum(1 for f in result["files"] if f["stamp"] is None),
+                         "retired": len(result["retired"]), "missing": len(result["missing"])}
+    return result
+
+
+def main(argv=None):
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)   # exit quietly when piped into head
+    here = os.path.dirname(os.path.abspath(__file__))
+    ap = argparse.ArgumentParser(description="Report drift of a repository's copy of the test-credit post-deploy harness "
+                                             "from the skill's current copy. Prints JSON.")
+    ap.add_argument("repos", nargs="+", metavar="REPO", help="repository path(s) to check")
+    ap.add_argument("--skill-dir", default=os.path.join(here, "..", "assets", "harness"),
+                    help="the skill's shipped harness folder (default: next to this script)")
+    ap.add_argument("--fail-on-drift", action="store_true",
+                    help="exit 1 if any repo has a differing file, an old or missing stamp, or a retired file")
+    args = ap.parse_args(argv)
+    skill_dir = os.path.abspath(args.skill_dir)
+    if not os.path.isdir(skill_dir):
+        print("skill harness folder not found: " + skill_dir, file=sys.stderr)
+        return 2
+    shipped = load_shipped(skill_dir)
+    versions = {e["stamp"] for entries in shipped.values() for e in entries if e["stamp"] is not None}
+    current = max(versions) if versions else None
+    reports = [scan(r, shipped, current) for r in args.repos]
+    json.dump({"skill_dir": skill_dir, "current": current, "repos": reports}, sys.stdout, indent=2)
+    print()
+    if args.fail_on_drift:
+        for r in reports:
+            s = r.get("summary", {})
+            if r.get("error") or s.get("differs") or s.get("no_stamp") or s.get("retired") or \
+                    any(f.get("stale_stamp") for f in r["files"]):
+                return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=scripts/index_automation.py bytes=11227 sha256=5d7a9bdf3678c77411344addb000217e8b1cdef5fdb85b4ac11e038c81fafe08 final_newline=yes @@@
+#!/usr/bin/env python3
+"""Index an existing shared test-automation repo, and match its tests to apps.
+
+Usage:
+    python3 index_automation.py <automation-repo> --apps orders-service,billing-service,...
+
+Reads every Cucumber feature file and every JUnit or TestNG test class in the repo, and for each
+app named in --apps lists the tests that appear to be about it. A test matches an app when the
+app's name (or its name without a suffix such as -service, -api or -lambda) appears in the file's
+path, in a tag, or in the scenario or test's own text.
+
+Prints JSON:
+
+    apps          for each app: the scenarios and test classes matched, and why each matched
+    unmatched     scenarios and test classes that matched no app, for a person or the agent to place
+    step_files    step-definition files, with the request paths and settings each one mentions
+    summary       counts
+
+For each scenario it also reports: its tags, its steps, how many actions it has (one action is an
+acceptance-shaped test, two or more a journey), whether a tag marks it as switched off, whether it
+looks like a browser test, and which other apps it mentions.
+
+To help choose which to reuse, each scenario also carries priority_tags (tags such as @smoke or
+@critical that the team used to mark what matters most) and same_steps_as (the title of an earlier
+scenario for that app with the same steps and different values).
+
+A match on the file's path or a tag is "strong". A match only on the wording is "weak": a short app
+name is often an ordinary word, so read weak matches before using them.
+
+Matching on names is a first pass. A scenario about an app that never names it lands in
+"unmatched"; read those before concluding an app has no existing tests.
+"""
+import signal
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # exit quietly when piped into head
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+SKIP_DIRS = {".git", "target", "build", "node_modules", ".gradle", ".idea", "out", "bin"}
+SUFFIXES = ("-service", "-svc", "-api", "-lambda", "-app", "-function")
+OFF_TAGS = {"@wip", "@ignore", "@ignored", "@disabled", "@skip", "@manual", "@broken", "@flaky"}
+UI_TAGS = {"@ui", "@browser", "@selenium", "@web", "@frontend"}
+PRIORITY_TAGS = {"@smoke", "@sanity", "@critical", "@p0", "@p1", "@happy-path", "@happypath", "@core", "@bvt"}
+VALUE = re.compile(r'"[^"]*"|\'[^\']*\'|<[^>]*>|\b\d+(\.\d+)?\b')
+UI_CODE = re.compile(r"org\.openqa\.selenium|com\.microsoft\.playwright|WebDriver\b")
+
+FEATURE_TITLE = re.compile(r"^\s*Feature:\s*(.*)$", re.M)
+SCENARIO = re.compile(r"^\s*(Scenario Outline|Scenario Template|Scenario|Example):\s*(.*)$", re.M)
+STEP = re.compile(r"^\s*(Given|When|Then|And|But|\*)\s+(.*\S)\s*$")
+TAG_LINE = re.compile(r"^\s*(@\S+(\s+@\S+)*)\s*$")
+TEST_METHOD = re.compile(r"@(?:Test|ParameterizedTest)\b[^;{]*?\b(?:void|[\w<>\[\]]+)\s+(\w+)\s*\(", re.S)
+STEP_ANNOTATION = re.compile(r'@(?:Given|When|Then|And|But)\(\s*"((?:[^"\\]|\\.)*)"')
+REQUEST_PATH = re.compile(r'"(/[A-Za-z0-9_\-{}/.:]+)"')
+SETTING = re.compile(r'(?:getProperty|getenv|getString|getConfig|@Value)\(\s*"?\$?\{?([A-Za-z0-9_.\-]+)')
+
+
+def read(path):
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def names_for(app):
+    """The app's name and looser forms of it, longest first."""
+    forms = {app.lower()}
+    base = app.lower()
+    for suffix in SUFFIXES:
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            forms.add(base)
+            break
+    for form in list(forms):
+        forms.add(form.replace("-", "_"))
+        forms.add(form.replace("-", ""))
+        forms.add(form.replace("-", " "))
+    return sorted((f for f in forms if len(f) >= 4), key=len, reverse=True)
+
+
+def mentions(text, forms):
+    lowered = text.lower()
+    return any(re.search(r"(?<![a-z0-9])" + re.escape(form) + r"(?![a-z0-9])", lowered) for form in forms)
+
+
+def parse_feature(path, rel):
+    text = read(path)
+    lines = text.splitlines()
+    title = FEATURE_TITLE.search(text)
+    feature_tags, scenarios, pending_tags, current = [], [], [], None
+    seen_feature, section = False, None
+    for line in lines:
+        tag_line = TAG_LINE.match(line)
+        if tag_line:
+            pending_tags += tag_line.group(1).split()
+            continue
+        if not seen_feature and line.strip().startswith("Feature:"):
+            seen_feature, feature_tags, pending_tags = True, pending_tags, []
+            continue
+        if re.match(r"^\s*(Examples|Scenarios):", line):
+            # Tags above Examples belong to the outline, not to the scenario that follows.
+            if current is not None:
+                current["tags"] = sorted(set(current["tags"] + pending_tags))
+            pending_tags = []
+            continue
+        scenario = SCENARIO.match(line)
+        if scenario:
+            current = {"file": str(rel), "feature": title.group(1).strip() if title else "",
+                       "title": scenario.group(2).strip(), "tags": sorted(set(feature_tags + pending_tags)),
+                       "steps": [], "actions": 0}
+            scenarios.append(current)
+            pending_tags, section = [], None
+            continue
+        step = STEP.match(line)
+        if step and current is not None:
+            keyword = step.group(1)
+            if keyword in ("Given", "When", "Then"):
+                section = keyword
+            if section == "When":
+                current["actions"] += 1
+            current["steps"].append(f"{keyword} {step.group(2)}")
+    for scenario in scenarios:
+        tags = {t.lower() for t in scenario["tags"]}
+        scenario["switched_off"] = bool(tags & OFF_TAGS)
+        # A browser test by its tags, or by what its steps say they do.
+        scenario["browser_test"] = bool(tags & UI_TAGS) or bool(
+            re.search(r"\b(browser|selenium|webdriver|playwright|click(s|ed)?)\b", " ".join(scenario.get("steps", [])), re.I))
+        scenario["priority_tags"] = sorted(tags & PRIORITY_TAGS)
+        # The same steps with different values are one test written several times.
+        scenario["_shape"] = tuple(VALUE.sub("#", step.lower()) for step in scenario["steps"])
+    return scenarios
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("repo")
+    parser.add_argument("--apps", required=True, help="comma-separated app names, as in apps.md")
+    args = parser.parse_args()
+    repo = Path(args.repo).resolve()
+    if not repo.is_dir():
+        sys.exit(f"{repo} is not a directory")
+    apps = [a.strip() for a in args.apps.split(",") if a.strip()]
+    forms = {app: names_for(app) for app in apps}
+
+    scenarios, test_classes, step_files = [], [], []
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for name in filenames:
+            path = Path(dirpath) / name
+            rel = path.relative_to(repo)
+            if name.endswith(".feature"):
+                scenarios += parse_feature(path, rel)
+            elif path.suffix in (".java", ".kt", ".groovy"):
+                text = read(path)
+                patterns = STEP_ANNOTATION.findall(text)
+                if patterns:
+                    step_files.append({
+                        "file": str(rel), "steps_defined": len(patterns),
+                        "request_paths": sorted(set(REQUEST_PATH.findall(text)))[:40],
+                        "settings_read": sorted(set(SETTING.findall(text)))[:40],
+                        "browser_code": bool(UI_CODE.search(text)),
+                    })
+                elif "@Test" in text or "@ParameterizedTest" in text:
+                    methods = TEST_METHOD.findall(text)
+                    if methods:
+                        test_classes.append({
+                            "file": str(rel), "tests": methods[:60],
+                            "request_paths": sorted(set(REQUEST_PATH.findall(text)))[:40],
+                            "browser_code": bool(UI_CODE.search(text)), "_text": text,
+                        })
+
+    result = {"apps": {app: {"scenarios": [], "test_classes": []} for app in apps},
+              "unmatched": {"scenarios": [], "test_classes": []}}
+    for scenario in scenarios:
+        placed = False
+        where = {
+            "the file's path": scenario["file"],
+            "a tag": " ".join(scenario["tags"]),
+            "the scenario's text": " ".join([scenario["feature"], scenario["title"]] + scenario["steps"]),
+        }
+        hits = {app: [label for label, text in where.items() if mentions(text, forms[app])] for app in apps}
+        involved = [app for app in apps if hits[app]]
+        for app in involved:
+            strong = "the file's path" in hits[app] or "a tag" in hits[app]
+            entry = dict(scenario, matched_in=hits[app], match="strong" if strong else "weak",
+                         other_apps=[a for a in involved if a != app])
+            result["apps"][app]["scenarios"].append(entry)
+            placed = True
+        if not placed:
+            result["unmatched"]["scenarios"].append(scenario)
+    for test_class in test_classes:
+        text = test_class.pop("_text")
+        involved = [app for app in apps if mentions(test_class["file"], forms[app]) or mentions(text, forms[app])]
+        for app in involved:
+            result["apps"][app]["test_classes"].append(dict(test_class, other_apps=[a for a in involved if a != app]))
+        if not involved:
+            result["unmatched"]["test_classes"].append(test_class)
+
+    # Within each app, point later copies of the same steps at the first one.
+    for app_entry in result["apps"].values():
+        first_with_shape = {}
+        for scenario in app_entry["scenarios"]:
+            shape = scenario.pop("_shape", ())
+            earlier = first_with_shape.get(shape)
+            scenario["same_steps_as"] = earlier if earlier and shape else None
+            first_with_shape.setdefault(shape, scenario["title"])
+    for scenario in result["unmatched"]["scenarios"]:
+        scenario.pop("_shape", None)
+
+    result["step_files"] = step_files
+    result["summary"] = {
+        "feature_scenarios": len(scenarios),
+        "test_classes": len(test_classes),
+        "step_definition_files": len(step_files),
+        "per_app": {app: {"scenarios": len(v["scenarios"]),
+                          "usable_now": sum(1 for s in v["scenarios"] if not s["switched_off"] and not s["browser_test"]),
+                          "weak_matches": sum(1 for s in v["scenarios"] if s["match"] == "weak"),
+                          "marked_priority": sum(1 for s in v["scenarios"] if s["priority_tags"]),
+                          "repeats_of_another": sum(1 for s in v["scenarios"] if s["same_steps_as"]),
+                          "test_classes": len(v["test_classes"])} for app, v in result["apps"].items()},
+        "unmatched_scenarios": len(result["unmatched"]["scenarios"]),
+        "unmatched_test_classes": len(result["unmatched"]["test_classes"]),
+    }
+    json.dump(result, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+
+
+if __name__ == "__main__":
+    main()
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=scripts/matrix_from_page.py bytes=5106 sha256=688623876191bbe19f895a3be1fd501fb02e5e68d0bf9ad2c901a549f47e5dc9 final_newline=yes @@@
+#!/usr/bin/env python3
+"""Pull the campaign matrix out of a saved copy of the tracker page and write it as matrix.md.
+
+Usage:
+    python3 matrix_from_page.py <saved-page.md> <working-folder>
+
+Save the tracker page's text to a file first, with whatever tool reaches the page. This finds the
+table whose header row has "App" and "unit" in it, copies it cell for cell (the "Claimed by" column
+included), and writes it to <working-folder>/matrix.md, which next_items.py reads. It also prints any
+row of the page's Controls table as "name: value" lines, to compare with campaign.md.
+
+It stops, and writes nothing, when:
+    the working folder does not exist
+    the page has no matrix table, or more than one table with App and unit columns (delete the old copy)
+    a stage cell holds something that is not one of the campaign's words (it prints the cells; fix the
+    page, then pull again)
+
+An existing matrix.md is first copied to matrix.md.bak, and any claim in it that the page does not
+have is printed: it was written locally and never reached the page.
+"""
+import signal
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # exit quietly when piped into head
+import pathlib
+import shutil
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import next_items  # noqa: E402  (shares the word list and the cell reader)
+
+
+def tables(text):
+    block = []
+    for line in text.splitlines() + [""]:
+        if line.strip().startswith("|"):
+            block.append(line.rstrip())
+        elif block:
+            yield block
+            block = []
+
+
+def cells(row):
+    return [c.strip() for c in row.strip().strip("|").split("|")]
+
+
+def main():
+    if len(sys.argv) != 3 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0 if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help") else 2)
+    source, folder = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+    if not source.is_file():
+        sys.exit(f"The saved page {source} does not exist.")
+    if not folder.is_dir():
+        sys.exit(f"The working folder {folder} does not exist. Create it, or give the campaign's folder.")
+    page = source.read_text(encoding="utf-8-sig")
+    matrices, controls = [], None
+    for table in tables(page):
+        header = [c.lower() for c in cells(table[0])]
+        if "app" in header and "unit" in header:
+            matrices.append(table)
+        elif header and header[0] in ("setting", "control") or (len(header) >= 2 and header[1] == "value"):
+            controls = table
+    if not matrices:
+        sys.exit("No matrix found: the page has no table with App and unit columns.")
+    if len(matrices) > 1:
+        sys.exit(f"{len(matrices)} tables on the page have App and unit columns, so it is not clear which is the matrix. "
+                 "Remove the old copy from the page (or from the saved text) and pull again. Nothing was written.")
+    matrix = matrices[0]
+
+    # Every stage cell must be a word the campaign understands, or the picker would act on a guess.
+    header = [next_items.clean_text(c).lower() for c in cells(matrix[0])]
+    colmap = next_items.stage_columns(header)
+    bad = []
+    for row in matrix[2:]:
+        row_cells = cells(row)
+        if set("".join(row_cells)) <= set("-: "):
+            continue
+        record = dict(zip(header, row_cells))
+        for stage, column in colmap.items():
+            if next_items.state_of(record.get(column, "")) is None:
+                bad.append((record.get("app", "?"), stage, record.get(column, "")))
+    if bad:
+        print(f"Not written: {len(bad)} stage cell(s) on the page are not one of {', '.join(next_items.WORDS)} or blank:",
+              file=sys.stderr)
+        for app, stage, cell in bad:
+            print(f"  {next_items.clean_text(app)} / {stage}: {cell!r}")
+        sys.exit(1)
+
+    out = folder / "matrix.md"
+    if out.exists():
+        old_claims = {}
+        try:
+            old_rows, _columns = next_items.read_table(out)
+            old_claims = {app: (r.get("claimed by") or r.get("claim") or "").strip() for app, r in old_rows.items()}
+        except (OSError, UnicodeDecodeError):
+            pass
+        shutil.copyfile(out, folder / "matrix.md.bak")
+        new_text = "\n".join(matrix)
+        lost = [f"{app}: {claim}" for app, claim in old_claims.items() if claim.strip("- ") and claim not in new_text]
+        print(f"kept the previous matrix.md as {folder / 'matrix.md.bak'}")
+        if lost:
+            print("claims in the old matrix.md that the page does not have (never written to the page, or since cleared):")
+            for item in lost:
+                print(f"  {item}")
+    out.write_text("# Test-credit campaign (copied from the tracker page)\n\n" + "\n".join(matrix) + "\n", encoding="utf-8")
+    print(f"wrote {out} with {len(matrix) - 2} app rows")
+    if controls:
+        print("controls on the page:")
+        for row in controls[2:]:
+            row_cells = cells(row)
+            if len(row_cells) >= 2:
+                print(f"  {row_cells[0].strip('`')}: {row_cells[1].strip('`')}")
+
+
+if __name__ == "__main__":
+    main()
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=scripts/next_items.py bytes=24307 sha256=435987d2c4257aaa86503fb9ae14f4effc3858dadc7d1c955b8fb632e226022b final_newline=yes @@@
+#!/usr/bin/env python3
+"""Decide what a test-credit campaign should work on next.
+
+Usage:
+    python3 next_items.py <working-folder>
+    python3 next_items.py -h | --help
+
+Reads three files from the working folder (UTF-8, with or without a byte order mark):
+
+    matrix.md      the campaign matrix: what the team decided to do, and where each piece stands
+    campaign.md    the campaign's settings
+    dashboard.md   optional: the latest snapshot of the credit dashboard, in its own words
+
+The campaign matrix is not a copy of the dashboard. A stage cell is blank when that stage is not
+part of the campaign, whether because the dashboard already shows it as met, because it is descoped,
+or because the team chose to leave it. Otherwise it holds one of the campaign's words (markdown,
+links and HTML around the word are ignored; the word must stand alone, so PROPOSED is not PR):
+
+    MISSING            to do: no tests of this kind exist
+    WIRING             to do: tests exist, but nothing reports them to the dashboard
+    PR <link>          a pull request from this campaign is open
+    MERGED             merged; waiting for the dashboard to show the credit
+    TAKEN <branch>     someone outside the campaign is already on it; the app is left alone
+    BLOCKED            cannot progress; the reason is in Notes
+    N/A?               appears not to apply; waiting on a decision
+    DONE               finished and confirmed
+
+Prints JSON:
+
+    next                    work items to start now, in order
+    resume                  apps this campaign claimed itself, whose claim has gone stale: a run
+                            that died. Pick the work up again from the app's branch and notes.
+                            They do not use up open slots
+    slots, run_at_once      how many more apps may be in progress, and how many agents at once
+    open_prs, claimed       apps in progress
+    taken_outside_campaign  apps with a TAKEN cell
+    waiting_on_people       cells marked BLOCKED or N/A?
+    finished_apps           apps whose every campaign cell is DONE
+    counts                  how many campaign cells are in each state
+    unrecognised            cells whose text is none of the words above. Check this first: the app
+                            is withheld from `next` until the cell is fixed, and matrix_from_page.py
+                            refuses to copy a page that has one
+    warnings                things to fix in the files: an unknown setting, a missing stage column,
+                            work in a column that no slice in `order` covers, a blank pilot_apps
+
+and, when dashboard.md is present:
+
+    confirm_done            campaign cells the dashboard now shows as met: check, then mark DONE
+    gaps_not_in_campaign    stages the dashboard shows as not met that the campaign leaves blank
+    beyond_credit           campaign cells for stages the dashboard has descoped or exempted
+    done_but_dashboard_disagrees   cells the campaign calls DONE that the dashboard shows as not met
+    dashboard_counts        the dashboard's own statuses, counted
+
+With work_unit "app" (the default) a work item is one app:
+
+    wiring   every WIRING stage of that app: small, and done first across all apps
+    app      everything MISSING for that app, walked through in order by one agent
+
+With work_unit "slice" each of wiring, unit, component, post-deploy, contract and migration is its
+own item.
+
+The matrix may have a sixth column, "migration", for moving an app's tests out of a shared
+automation repo. It uses the same words (TODO or MISSING for still to do, then PR, BLOCKED, DONE),
+and by default comes last, after the work that earns credit.
+
+Rules: an app in progress (open PR or claimed) gets no new work; no more than max_open_prs apps are
+in progress; until pilot_done is yes, only pilot apps are picked; if paused is yes, nothing is.
+Claims go in a "Claimed by" column as "<claim_name> <date and time in UTC>", for example
+"test-credit-agent 2026-01-15T14:05Z"; claim_name is a setting and defaults to test-credit-agent. Claims
+older than claim_expires_hours are listed as stale; a stale claim that starts with claim_name is the
+campaign's own, and is listed under resume. Anyone else's stale claim is never resumed.
+"""
+import signal
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # exit quietly when piped into head
+import difflib
+import html
+import json
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+# The five test stages, and "migration": moving an app's tests out of a shared automation repo.
+STAGES = ["unit", "component", "contract", "acceptance", "e2e", "migration"]
+WORDS = ["MISSING", "WIRING", "PR", "MERGED", "TAKEN", "BLOCKED", "N/A?", "DONE"]
+# Words from earlier versions of this skill, still understood.
+OLD_WORDS = {"CREDITED": "DONE", "IN PLACE": "DONE", "EXEMPT": "", "TODO WIRING": "WIRING", "TODO": "MISSING"}
+OPEN = ("MISSING", "WIRING", "PR", "MERGED", "TAKEN", "BLOCKED", "N/A?")
+UNRECOGNISED = "UNRECOGNISED"
+SLICE_CELLS = {
+    "unit": ["unit"],
+    "component": ["component"],
+    "post-deploy": ["acceptance", "e2e"],
+    "contract": ["contract"],
+    "migration": ["migration"],
+}
+DEFAULTS = {
+    "max_open_prs": "5",
+    "pilot_apps": "",
+    "pilot_done": "no",
+    "order": "wiring, unit, component, post-deploy, contract, migration",
+    "skip_apps": "",
+    "claim_expires_hours": "24",
+    "claim_name": "test-credit-agent",
+    "paused": "no",
+    "work_unit": "app",
+    "max_parallel_agents": "2",
+    "pr_per": "stage",
+    "own_app_changes": "trigger",
+    "hold_stages": "",
+    "items_per_run": "",
+    "dashboard_done": "",
+    "dashboard_exempt": "",
+    "tracker": "",
+}
+CLAIM_TIME = re.compile(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})")
+
+
+def clean_text(text):
+    """A cell or value without markdown, links, HTML or status macros around it."""
+    text = html.unescape(text)
+    text = re.sub(r"\{status[^}]*?title=([^|}]*)[^}]*\}", r"\1", text)
+    text = re.sub(r"<[^>]*>", "", text)
+    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"[*`~\[\]]+", "", text)
+    text = re.sub(r"(?<!\w)_+|_+(?!\w)", "", text)
+    return " ".join(text.replace(" ", " ").split())
+
+
+def leads_with(text, word):
+    """True if text starts with the whole word: PR in PR #4 and PR#4, not in PROPOSED."""
+    if not text.startswith(word):
+        return False
+    rest = text[len(word):]
+    return rest == "" or not (rest[0].isalnum() or rest[0] == "_")
+
+
+def state_of(cell):
+    """Return the campaign word a cell starts with, "" for a blank cell, or None if unrecognised."""
+    text = clean_text(cell).upper()
+    if text in ("", "-", "—", "–"):
+        return ""
+    for old, new in sorted(OLD_WORDS.items(), key=lambda item: -len(item[0])):
+        if leads_with(text, old):
+            return new
+    for word in WORDS:
+        if leads_with(text, word):
+            return word
+    return None
+
+
+def stage_columns(columns):
+    """{stage: column key} for the stage columns a header row has. A header such as "Unit tests"
+    or "Acceptance (post-deploy)" is read as the stage its first word names."""
+    found = {}
+    for stage in STAGES:
+        for column in columns:
+            if column == stage or (column.startswith(stage) and not column[len(stage)].isalnum()):
+                found[stage] = column
+                break
+    return found
+
+
+def read_table(path):
+    """Return ({app: {column: cell text}}, [columns]) from the first table whose header starts with App."""
+    rows, columns = {}, None
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        if not line.strip().startswith("|"):
+            if columns and rows:
+                break
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if columns is None:
+            if cells and clean_text(cells[0]).lower() == "app":
+                columns = [clean_text(c).lower() for c in cells]
+            continue
+        if set("".join(cells)) <= set("-: "):
+            continue
+        row = dict(zip(columns, cells))
+        app = clean_text(row.get("app", ""))
+        if app:
+            rows[app] = row
+    return rows, columns or []
+
+
+def read_settings(path, warnings):
+    settings = dict(DEFAULTS)
+    if not path.exists():
+        return settings
+    in_settings, has_section = True, False
+    lines = path.read_text(encoding="utf-8-sig").splitlines()
+    has_section = any(re.match(r"^#{1,6}\s*settings\s*$", line, re.I) for line in lines)
+    if has_section:
+        in_settings = False
+    for line in lines:
+        heading = re.match(r"^#{1,6}\s*(.*?)\s*$", line)
+        if heading:
+            in_settings = heading.group(1).lower() == "settings" if has_section else True
+            continue
+        match = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*?)\s*$", line)
+        if not match:
+            continue
+        key, value = match.group(1).lower(), clean_text(match.group(2))
+        if key in DEFAULTS:
+            settings[key] = value
+        elif in_settings and has_section:
+            close = difflib.get_close_matches(key, list(DEFAULTS), n=1)
+            hint = f" (did you mean {close[0]}?)" if close else ""
+            warnings.append(f"campaign.md: unknown setting '{key}'{hint}; it is ignored.")
+    return settings
+
+
+def as_list(value):
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def flag(settings, key, yes_words, warnings):
+    """A yes/no setting: only its first word counts, so 'yes (until Monday)' is yes."""
+    first = (settings[key].split() or [""])[0].strip(".,;:").lower()
+    if first in yes_words:
+        return True
+    if first not in ("", "no", "false", "n", "off"):
+        warnings.append(f"campaign.md: {key} is '{settings[key]}'; only yes or no is understood, so it is treated as no.")
+    return False
+
+
+def number(settings, key):
+    match = re.match(r"\s*(\d+(?:\.\d+)?)", settings[key])
+    if not match:
+        sys.exit(f"campaign.md {key} must be a number.")
+    return float(match.group(1))
+
+
+def main():
+    if len(sys.argv) == 2 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0)
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    folder = Path(sys.argv[1])
+    if not (folder / "matrix.md").exists():
+        sys.exit(f"No matrix.md in {folder}. Plan the campaign first.")
+    warnings = []
+    rows, columns = read_table(folder / "matrix.md")
+    if not rows:
+        sys.exit("matrix.md has no table starting with an App column.")
+    colmap = stage_columns(columns)
+    for stage in STAGES:
+        if stage not in colmap:
+            warnings.append(f"matrix.md has no '{stage}' column, so every {stage} cell is read as blank (not in the campaign).")
+    settings = read_settings(folder / "campaign.md", warnings)
+
+    order = [clean_text(s).lower() for s in as_list(settings["order"])]
+    unknown = [s for s in order if s != "wiring" and s not in SLICE_CELLS]
+    if unknown:
+        sys.exit(f"campaign.md order has unknown slices: {unknown}")
+    work_unit = settings["work_unit"].lower()
+    if work_unit not in ("app", "slice"):
+        sys.exit("campaign.md work_unit must be app or slice.")
+    pr_per = settings["pr_per"].lower()
+    if pr_per not in ("stage", "app"):
+        sys.exit("campaign.md pr_per must be stage or app.")
+    own_app_changes = settings["own_app_changes"].lower()
+    if own_app_changes not in ("propose", "read-only", "trigger", "all"):
+        sys.exit("campaign.md own_app_changes must be propose, read-only, trigger or all.")
+    pilot_apps = as_list(settings["pilot_apps"])
+    pilot_done = flag(settings, "pilot_done", ("yes", "true", "done", "y"), warnings)
+    skip_apps = set(as_list(settings["skip_apps"]))
+    # Stages that cannot be worked on yet, for example because nothing is known about how they earn credit.
+    # A slice name such as post-deploy holds the stages in it.
+    hold_stages = set()
+    for name in (n.lower() for n in as_list(settings["hold_stages"])):
+        if name in STAGES:
+            hold_stages.add(name)
+        elif name in SLICE_CELLS:
+            hold_stages.update(SLICE_CELLS[name])
+        else:
+            warnings.append(f"campaign.md: hold_stages has '{name}', which is not a stage or slice "
+                            f"({', '.join(STAGES)}, post-deploy); it holds nothing.")
+    paused = flag(settings, "paused", ("yes", "true", "y", "on"), warnings)
+    per_run_match = re.match(r"\s*(\d+)", settings["items_per_run"])
+    per_run = int(per_run_match.group(1)) if per_run_match else 10 ** 6
+    max_open = int(number(settings, "max_open_prs"))
+    run_at_once = max(1, int(number(settings, "max_parallel_agents")))
+    expires = timedelta(hours=number(settings, "claim_expires_hours"))
+    claim_name = settings["claim_name"].strip().lower() or DEFAULTS["claim_name"]
+    if not pilot_done and not pilot_apps:
+        warnings.append("campaign.md: pilot_apps is blank and pilot_done is not yes, so no app can be picked. "
+                        "Name the pilot apps, or set pilot_done once the pilot is reviewed.")
+
+    apps, notes, claims, unrecognised = {}, {}, {}, []
+    for app, row in rows.items():
+        apps[app] = {}
+        for stage in STAGES:
+            cell = row.get(colmap.get(stage, ""), "")
+            state = state_of(cell)
+            if state is None:
+                unrecognised.append({"app": app, "stage": stage, "cell": cell})
+                state = UNRECOGNISED  # do not act on a cell nobody can read
+            apps[app][stage] = state
+        notes[app] = row.get("notes", "")
+        claim = (row.get("claimed by") or row.get("claim") or "").strip().strip("-").strip()
+        if claim:
+            claims[app] = claim
+    withheld = sorted({u["app"] for u in unrecognised})
+    if unrecognised:
+        shown = "; ".join(f"{u['app']} {u['stage']}: '{u['cell']}'" for u in unrecognised[:8])
+        warnings.append(f"{len(unrecognised)} unrecognised cell(s) in matrix.md ({shown}"
+                        f"{'; ...' if len(unrecognised) > 8 else ''}). Apps with one are withheld from `next` until the "
+                        f"cell holds one of: {', '.join(WORDS)}, or is blank.")
+
+    # Work in a column no slice in `order` covers is never handed out: say so.
+    for stage in STAGES:
+        if stage in hold_stages or stage not in colmap:
+            continue
+        covering = [name for name, cells in SLICE_CELLS.items() if stage in cells]
+        missing = sum(1 for cells in apps.values() if cells[stage] == "MISSING")
+        wiring = sum(1 for cells in apps.values() if cells[stage] == "WIRING")
+        if missing and not any(name in order for name in covering):
+            warnings.append(f"{missing} MISSING cell(s) in the '{stage}' column will never be handed out: `order` has no "
+                            f"slice that covers it. Add '{covering[0]}' to order (in campaign.md and on the tracker page).")
+        if wiring and "wiring" not in order:
+            warnings.append(f"{wiring} WIRING cell(s) in the '{stage}' column will never be handed out: add 'wiring' to order.")
+
+    open_prs = sorted(app for app, cells in apps.items() if "PR" in cells.values())
+    taken = sorted(app for app, cells in apps.items() if "TAKEN" in cells.values())
+
+    now = datetime.now(timezone.utc)
+    stale_claims, stale_own = [], set()
+    for app, claim in sorted(claims.items()):
+        when = CLAIM_TIME.search(claim)
+        if not when:
+            stale_claims.append({"app": app, "claimed_by": claim, "problem": "no date and time in the claim"})
+            continue
+        claimed_at = datetime.strptime(" ".join(when.groups()), "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+        if now - claimed_at > expires:
+            own = clean_text(claim).lower().startswith(claim_name)
+            stale_claims.append({"app": app, "claimed_by": claim,
+                                 "problem": f"older than {settings['claim_expires_hours']} hours",
+                                 "own": own})
+            if own and app not in open_prs and app not in taken and app not in skip_apps:
+                stale_own.add(app)
+    # A claim left by this campaign's own dead run is picked up again, not counted as work in progress.
+    in_progress = set(open_prs) | (set(claims) - stale_own)
+    slots = max(0, max_open - len(in_progress))
+
+    def first_slice(cells):
+        for name in order:
+            if name == "wiring":
+                stages = [s for s in STAGES if cells[s] == "WIRING" and s not in hold_stages]
+            else:
+                stages = [s for s in SLICE_CELLS[name] if cells[s] == "MISSING" and s not in hold_stages]
+            if stages:
+                return name, stages
+        return None, []
+
+    def whole_app(cells):
+        """Wiring first if there is any; otherwise everything missing, in the campaign's order."""
+        wiring = [s for s in STAGES if cells[s] == "WIRING" and s not in hold_stages]
+        if wiring and "wiring" in order:
+            return "wiring", wiring
+        stages = [s for name in order if name != "wiring" for s in SLICE_CELLS[name]
+                  if cells[s] == "MISSING" and s not in hold_stages]
+        return ("app", stages) if stages else (None, [])
+
+    pick = whole_app if work_unit == "app" else first_slice
+    candidates, held_for_pilot = [], []
+    for app, cells in apps.items():
+        if app in in_progress or app in stale_own or app in skip_apps or app in taken or app in withheld:
+            continue
+        name, stages = pick(cells)
+        if name is None:
+            continue
+        if not pilot_done and app not in pilot_apps:
+            held_for_pilot.append(app)
+            continue
+        remaining = sum(1 for s in STAGES if cells[s] in OPEN)
+        if name in order:
+            rank = order.index(name)
+        else:
+            # A whole-app item ranks by the first kind of work it contains, so an app that still has
+            # credit to earn comes before one with only its migration left.
+            first = next((s for s in order if s != "wiring" and stages[0] in SLICE_CELLS[s]), None)
+            rank = order.index(first) if first else len(order)
+        candidates.append((rank, remaining, app, name, stages))
+    candidates.sort()
+
+    resume = []
+    for app in sorted(stale_own):
+        name, stages = pick(apps[app])
+        resume.append({"app": app, "claimed_by": claims[app], "slice": name, "stages": stages,
+                       "note": "the campaign's own claim from a run that did not finish: continue from the app's branch and notes"
+                               if stages else "stale own claim and nothing left to start: check the branch and PR, then clear the claim"})
+
+    counts = {}
+    for cells in apps.values():
+        for stage in STAGES:
+            label = cells[stage] or "(not in the campaign)"
+            if stage == "migration" and cells[stage]:
+                label = "migration " + cells[stage]
+            counts[label] = counts.get(label, 0) + 1
+
+    result = {
+        "paused": paused,
+        "work_unit": work_unit,
+        "run_at_once": run_at_once,
+        "pr_per": pr_per,
+        "own_app_changes": own_app_changes,
+        "why_nothing_to_start": ("paused" if paused else
+                                 "everything the pilot apps can do is done or waiting; a person reviews the pilot and sets pilot_done"
+                                 if not candidates and held_for_pilot and not pilot_done else
+                                 "no open-PR slots left" if candidates and slots == 0 else
+                                 "nothing left to hand out" if not candidates else ""),
+        "items_per_run": settings["items_per_run"] or "no limit",
+        "next": [] if paused else [{"app": app, "slice": name, "stages": stages}
+                                   for _, _, app, name, stages in candidates[:min(slots, per_run)]],
+        "resume": [] if paused else resume,
+        "slots": slots,
+        "open_prs": open_prs,
+        "claimed": [{"app": app, "claimed_by": claim} for app, claim in sorted(claims.items())],
+        "stale_claims": stale_claims,
+        "taken_outside_campaign": [{"app": app, "stages": [s for s in STAGES if apps[app][s] == "TAKEN"],
+                                    "notes": notes.get(app, "")} for app in taken],
+        "not_started_for_lack_of_slots": [app for _, _, app, _, _ in candidates[slots:]],
+        "merged_waiting_for_the_dashboard": [{"app": app, "stages": [s for s in STAGES if cells[s] == "MERGED"]}
+                                             for app, cells in sorted(apps.items()) if "MERGED" in cells.values()],
+        "held_until_pilot_done": sorted(held_for_pilot),
+        "held_stages_not_ready": [{"app": app, "stages": [s for s in STAGES if s in hold_stages and cells[s] in ("MISSING", "WIRING")]}
+                                  for app, cells in sorted(apps.items())
+                                  if any(s in hold_stages and cells[s] in ("MISSING", "WIRING") for s in STAGES)],
+        "pilot_done": pilot_done,
+        "waiting_on_people": [
+            {"app": app, "stage": stage, "state": cells[stage], "notes": notes.get(app, "")}
+            for app, cells in sorted(apps.items()) for stage in STAGES if cells[stage] in ("BLOCKED", "N/A?")
+        ],
+        "finished_apps": sorted(app for app, cells in apps.items()
+                                if "DONE" in cells.values() and not any(c in OPEN or c == UNRECOGNISED for c in cells.values())),
+        "counts": counts,
+        "unrecognised": unrecognised,
+        "withheld_for_unrecognised_cells": withheld,
+        "apps": len(apps),
+    }
+    if pilot_apps and not pilot_done:
+        missing = [a for a in pilot_apps if a not in apps]
+        if missing:
+            warnings.append(f"pilot_apps not found in matrix.md: {missing}")
+
+    # Compare with the dashboard, where a snapshot is at hand. The dashboard never changes the
+    # campaign by itself: these lists are for the agent to check and for people to decide on.
+    dashboard_path = folder / "dashboard.md"
+    if dashboard_path.exists():
+        done_words = {w.casefold() for w in as_list(settings["dashboard_done"])}
+        exempt_words = {w.casefold() for w in as_list(settings["dashboard_exempt"])}
+        board, board_columns = read_table(dashboard_path)
+        board_map = stage_columns(board_columns)
+        confirm, gaps, beyond, disagree, board_counts = [], [], [], [], {}
+        for app, row in board.items():
+            for stage in STAGES:
+                official = clean_text(row.get(board_map.get(stage, ""), ""))
+                if not official:
+                    continue
+                board_counts[official] = board_counts.get(official, 0) + 1
+                met = official.casefold() in done_words
+                exempt = official.casefold() in exempt_words
+                ours = apps.get(app, {}).get(stage, "")
+                entry = {"app": app, "stage": stage, "dashboard_says": official, "campaign_says": ours}
+                if met and ours in ("PR", "MERGED", "MISSING", "WIRING", "BLOCKED"):
+                    confirm.append(entry)
+                elif exempt and ours in OPEN:
+                    beyond.append(entry)
+                elif not met and not exempt and ours == "":
+                    gaps.append(entry)
+                elif not met and not exempt and ours == "DONE":
+                    disagree.append(entry)
+        result.update({
+            "confirm_done": confirm,
+            "gaps_not_in_campaign": gaps,
+            "beyond_credit": beyond,
+            "done_but_dashboard_disagrees": disagree,
+            "dashboard_counts": board_counts,
+        })
+        if not done_words:
+            warnings.append("campaign.md dashboard_done is empty, so the dashboard comparison cannot tell which "
+                            "statuses mean credit is earned.")
+
+    if warnings:
+        result["warnings"] = warnings
+        result["warning"] = " ".join(warnings)  # the older single-string form
+        for line in warnings:
+            print("WARNING: " + line, file=sys.stderr)
+    json.dump(result, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+
+
+if __name__ == "__main__":
+    main()
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=scripts/scan_repo.py bytes=30623 sha256=d767116b74bf83f021e1266995e99865cb695436d600be97f786e2f2a3b04d06 final_newline=yes @@@
+#!/usr/bin/env python3
+"""Scan Java/Spring repos for evidence of each test stage.
+
+Usage:
+    python3 scan_repo.py <repo-path> [<repo-path> ...]
+        [--upload-pattern REGEX]     lines in a Jenkinsfile that look like a results-service upload
+                                     (default: a guess, any step whose name contains "upload" or
+                                     "publish"; pass the real step name from contract §3 when known)
+        [--type-strings a,b,c]       exact results-service type strings to look for in Jenkinsfiles
+
+Prints a JSON list with one entry per repo.
+
+This reports what is in the repo, using text patterns. It does not know whether a
+stage is credited; only the dashboard does. Treat the output as a first pass and open
+the example files before trusting a surprising result.
+
+How Cucumber features are read (no Gherkin library is needed): doc strings, comments and table
+rows are ignored; Background and Rule steps and tags apply to the scenarios in their scope; a
+Scenario Outline counts once per Examples row (none: 0). An action is a When step, plus And/But
+steps that follow a When, so an acceptance scenario is one When with no And after it. Warnings
+(for example a Feature-level @single-action, which exempts nothing) are in each "warnings" list.
+"""
+import signal
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # exit quietly when piped into head
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+# Never entered, at any depth.
+SKIP_DIRS = {".git", "node_modules", ".gradle", ".idea"}
+# Build output: skipped only at module level, never inside src/ (a Java package may be called build or out).
+BUILD_OUTPUT_DIRS = {"target", "build", "out", "bin"}
+SOURCE_EXT = {".java", ".kt", ".groovy"}
+TYPE_DECL = re.compile(r"\b(?:class|interface|record|enum)\s+([A-Z]\w*)")
+BUILD_FILES = {"pom.xml", "build.gradle", "build.gradle.kts", "libs.versions.toml"}
+
+TEST_METHOD = re.compile(r"@(Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b")
+
+MARKERS = {
+    "contract": re.compile(
+        r"@Tag\([^)]*\bcontract\b[^)]*\)|@Pact\b|@PactTestFor\b|@Provider\(|@PactBroker\b|@PactFolder\b"
+        r"|@AutoConfigureStubRunner\b|PactVerificationInvocationContextProvider",
+        re.I,
+    ),
+    "component": re.compile(r"@Tag\([^)]*\bcomponent\b[^)]*\)|@SpringBootTest\b", re.I),
+    "slice": re.compile(
+        r"@(WebMvcTest|WebFluxTest|DataJpaTest|DataMongoTest|DataJdbcTest|JdbcTest|JsonTest"
+        r"|RestClientTest|DataRedisTest|GraphQlTest)\b"
+    ),
+    "spring_other": re.compile(r"SpringExtension|@ContextConfiguration\b|@SpringJUnitConfig\b"),
+}
+
+# A module, source set or package with one of these names holds post-deploy tests.
+POST_DEPLOY_PATH = re.compile(
+    r"(^|[-_./])(acceptance|e2e|end-?to-?end|functional|system-?tests?|bdd|smoke)([-_./]|$)", re.I
+)
+POST_DEPLOY_PACKAGES = {
+    "acceptance", "acceptancetest", "acceptancetests", "e2e", "e2etest", "e2etests", "endtoend", "bdd", "smoke",
+    "functionaltest", "functionaltests", "systemtest", "systemtests",
+}
+# Gradle source sets and camelCase names: e2eTest, acceptanceTest, functionalTests, systemTest.
+POST_DEPLOY_CAMEL = re.compile(r"^(acceptance|e2e|end-?to-?end|functional|system|bdd|smoke)[-_]?tests?$", re.I)
+
+BUILD_SIGNALS = {
+    "spring-cloud-contract": re.compile(r"spring-cloud-(starter-)?contract"),
+    "pact": re.compile(r"au\.com\.dius\.pact"),
+    "wiremock": re.compile(r"wiremock", re.I),
+    "testcontainers": re.compile(r"testcontainers", re.I),
+    "cucumber": re.compile(r"io\.cucumber|cucumber-java"),
+    "rest-assured": re.compile(r"rest-assured"),
+    "karate": re.compile(r"karate", re.I),
+    "failsafe": re.compile(r"maven-failsafe-plugin"),
+    "jacoco": re.compile(r"jacoco", re.I),
+}
+
+SPECIFIC_MAPPING = re.compile(r"@(Get|Post|Put|Delete|Patch)Mapping\b")
+REQUEST_MAPPING = re.compile(r"@RequestMapping\b")
+
+MAIN_SIGNALS = {
+    "rest_endpoints": SPECIFIC_MAPPING,
+    "message_publishers": re.compile(r"\b(KafkaTemplate|RabbitTemplate|JmsTemplate|StreamBridge)\b"),
+    "http_clients": re.compile(r"\b(RestTemplate|RestClient|WebClient)\b|@FeignClient\b|@HttpExchange\b|java\.net\.http\.HttpClient|\bOkHttpClient\b"),
+    "message_listeners": re.compile(r"@(KafkaListener|RabbitListener|JmsListener|SqsListener|StreamListener)\b"),
+    "scheduled_jobs": re.compile(r"@Scheduled\b"),
+    "lambda_handlers": re.compile(r"implements\s+Request(Stream)?Handler\b"),
+    "lambda_http_handlers": re.compile(r"implements\s+RequestHandler<\s*(APIGateway\w+|ApplicationLoadBalancer\w+)"),
+}
+
+# A class declaration at the start of a line (after annotations and modifiers), never one inside a comment or string.
+CLASS_DECL = re.compile(
+    r"^[ \t]*(?:@[\w.]+(?:\([^)]*\))?[ \t]+)*"
+    r"(?:(?:public|protected|private|abstract|final|static|sealed|non-sealed|strictfp|open|data|internal|inner|value)[ \t]+)*"
+    r"(?:class|interface|record|enum)[ \t]+(\w+)", re.M)
+ANNOTATION_DECL = re.compile(r"@interface\s+(\w+)")
+EXTENDS = re.compile(r"\bclass\s+\w+(?:<[^>{]*>)?\s+extends\s+([\w.]+)")
+ANNOTATION_USE = re.compile(r"@(\w+)")
+# Only tasks of type Test: tasks.register<Test>("x"), tasks.register("x", Test), task x(type: Test).
+GRADLE_TEST_TASK = re.compile(
+    r"""tasks\.(?:register|create)<Test>\(\s*["'](\w+)["']"""
+    r"""|tasks\.(?:register|create)\(\s*["'](\w+)["']\s*,\s*Test\b"""
+    r"""|task\s+(\w+)\s*\(\s*type:\s*Test\b"""
+)
+STAGE = re.compile(r"""stage\s*\(\s*["'](.+?)["']\s*\)""")
+LIBRARY = re.compile(r"""@Library\(\s*\[?\s*["'](.+?)["']""")
+POM_PARENT = re.compile(r"<parent>.*?<artifactId>\s*(.*?)\s*</artifactId>.*?</parent>", re.S)
+
+_JAVA_TOKEN = re.compile(
+    r'"""(?:\\.|[^\\])*?"""|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*.*?\*/', re.S)
+
+
+def strip_java(text, strings=False):
+    """The source without comments (newlines kept). With strings=True, string contents go too."""
+    def repl(match):
+        token = match.group(0)
+        if token.startswith(("//", "/*")):
+            return re.sub(r"[^\n]", "", token)
+        if strings:
+            return '""' + "\n" * token.count("\n")
+        return token
+    return _JAVA_TOKEN.sub(repl, text)
+
+
+# --- Gherkin, read without a parser -------------------------------------------------------------
+
+STEP_LINE = re.compile(r"^(Given|When|Then|And|But|\*)\s+(.*\S)\s*$")
+SCENARIO_LINE = re.compile(r"^(Scenario Outline|Scenario Template|Scenario|Example):\s*(.*)$")
+OUTLINE_WORDS = ("Scenario Outline", "Scenario Template")
+EXAMPLES_LINE = re.compile(r"^(Examples|Scenarios):")
+
+# The scenarios the harness ships (assets/harness/acceptance-tests/.../smoke.feature): only these are exempt.
+SMOKE_STEPS = {
+    ("the service's health is checked", "it reports that it is up"),
+    ("the service's health is checked", "every dependency it reports on is up"),
+}
+
+
+def norm_step(text):
+    return " ".join(text.lower().replace("’", "'").split())
+
+
+def parse_feature(text):
+    """Return (feature_tags, scenarios). Each scenario: title, tags (its own and its Rule's), steps,
+    background (steps in scope), runs (how many times Cucumber runs it), outline.
+    Doc strings, comments and table rows are ignored."""
+    feature_tags, scenarios = [], []
+    pending, rule_tags = [], []
+    bg_feature, bg_rule = [], []
+    in_rule, current, target = False, None, None
+    in_doc, delim = False, ""
+    in_examples, header_seen = False, False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if in_doc:
+            if line.startswith(delim):
+                in_doc = False
+            continue
+        if line.startswith('"""') or line.startswith("```"):
+            if line.count(line[:3]) < 2:
+                in_doc, delim = True, line[:3]
+            continue
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("@"):
+            pending += [t for t in re.split(r"\s+", line.split(" #")[0].strip()) if t.startswith("@")]
+            continue
+        if line.startswith("|"):
+            if in_examples and current is not None:
+                if header_seen:
+                    current["runs"] += 1
+                else:
+                    header_seen = True
+            continue
+        if line.startswith("Feature:"):
+            feature_tags, pending = pending, []
+            current, target, in_rule = None, None, False
+            continue
+        if line.startswith("Rule:"):
+            rule_tags, pending, in_rule = pending, [], True
+            bg_rule, current, target, in_examples = [], None, None, False
+            continue
+        if line.startswith("Background:"):
+            pending, current, in_examples = [], None, False
+            if in_rule:
+                bg_rule = []
+                target = bg_rule
+            else:
+                bg_feature = []
+                target = bg_feature
+            continue
+        scenario = SCENARIO_LINE.match(line)
+        if scenario:
+            current = {"title": scenario.group(2).strip(), "tags": list(rule_tags if in_rule else []) + pending,
+                       "steps": [], "background": list(bg_feature) + (list(bg_rule) if in_rule else []),
+                       "outline": scenario.group(1) in OUTLINE_WORDS, "runs": 0}
+            current["runs"] = 0 if current["outline"] else 1
+            scenarios.append(current)
+            target, pending, in_examples = current["steps"], [], False
+            continue
+        if EXAMPLES_LINE.match(line):
+            if current is not None:
+                current["tags"] += pending
+                in_examples, header_seen = True, False
+            pending = []
+            continue
+        step = STEP_LINE.match(line)
+        if step and target is not None:
+            target.append((step.group(1), step.group(2)))
+    return feature_tags, scenarios
+
+
+def count_actions(steps):
+    """How many action steps: When steps, plus And/But steps that follow a When."""
+    actions, section = 0, None
+    for keyword, _text in steps:
+        if keyword in ("Given", "When", "Then"):
+            section = keyword
+        if section == "When":
+            actions += 1
+    return actions
+
+
+# --- files --------------------------------------------------------------------------------------
+
+def walk(root):
+    root = Path(root)
+    for dirpath, dirnames, filenames in os.walk(root):
+        inside_src = "src" in Path(dirpath).relative_to(root).parts
+        dirnames[:] = [d for d in dirnames
+                       if d not in SKIP_DIRS and (inside_src or d not in BUILD_OUTPUT_DIRS)]
+        for name in filenames:
+            yield Path(dirpath) / name
+
+
+def read(path):
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def split_source_path(rel):
+    """Return (module, source_set, package_parts) for a path such as
+    orders/src/test/java/com/example/FooTest.java, or None if it is not under src/<set>/<lang>/."""
+    parts = rel.parts
+    if "src" not in parts:
+        return None
+    i = parts.index("src")
+    if len(parts) < i + 4:
+        return None
+    return "/".join(parts[:i]), parts[i + 1], parts[i + 3:-1]
+
+
+def post_deploy_name(part):
+    return part.lower() in POST_DEPLOY_PACKAGES or bool(POST_DEPLOY_CAMEL.match(part))
+
+
+def is_post_deploy(module, source_set, package_parts):
+    if POST_DEPLOY_PATH.search(module) or any(post_deploy_name(m) for m in module.split("/")):
+        return True
+    if POST_DEPLOY_PATH.search(source_set) or post_deploy_name(source_set):
+        return True
+    return any(post_deploy_name(p) for p in package_parts)
+
+
+def scan(repo):
+    repo = Path(repo).resolve()
+    result = {"repo": repo.name, "path": str(repo)}
+    if not repo.is_dir():
+        result["error"] = "not a directory"
+        return result
+
+    build_text, build_files, modules = "", [], set()
+    test_files, main_counts = [], {k: 0 for k in MAIN_SIGNALS}
+    main_types = set()   # the app's own classes, to tell a unit test that never touches the app
+    contract_files, pact_files, feature_files = [], [], []
+    jenkinsfiles, spinnaker = [], []
+
+    for path in walk(repo):
+        rel = path.relative_to(repo)
+        name = path.name
+        if name in BUILD_FILES:
+            build_text += "\n" + read(path)
+            build_files.append(str(rel))
+            if name != "libs.versions.toml":
+                modules.add(str(rel.parent) if str(rel.parent) != "." else "(root)")
+        elif name.startswith("Jenkinsfile") or name.endswith(".jenkinsfile"):
+            jenkinsfiles.append(path)
+        elif name.lower() == "dinghyfile" or ("spinnaker" in str(rel).lower()
+                                              and path.suffix not in SOURCE_EXT and not name.endswith(".feature")):
+            spinnaker.append(str(rel))
+        elif name.endswith(".feature"):
+            feature_files.append((rel, read(path)))
+        elif "resources" in rel.parts and "contracts" in rel.parts:
+            contract_files.append(str(rel))
+        elif "pacts" in rel.parts and name.endswith(".json"):
+            pact_files.append(str(rel))
+        elif path.suffix in SOURCE_EXT:
+            where = split_source_path(rel)
+            if where is None:
+                continue
+            module, source_set, package_parts = where
+            text = strip_java(read(path))
+            if source_set == "main":
+                main_types.update(TYPE_DECL.findall(text))
+                # Endpoints: method-level mappings; a class-level @RequestMapping is only a prefix.
+                specific = len(SPECIFIC_MAPPING.findall(text))
+                main_counts["rest_endpoints"] += specific if specific else len(REQUEST_MAPPING.findall(text))
+                main_counts["message_listeners"] += len(MAIN_SIGNALS["message_listeners"].findall(text))
+                main_counts["scheduled_jobs"] += len(MAIN_SIGNALS["scheduled_jobs"].findall(text))
+                for key in ("lambda_handlers", "lambda_http_handlers"):
+                    main_counts[key] += len(MAIN_SIGNALS[key].findall(text))
+                # Clients and publishers: count the classes that use one, not every mention.
+                for key in ("http_clients", "message_publishers"):
+                    main_counts[key] += 1 if MAIN_SIGNALS[key].search(text) else 0
+            else:
+                test_files.append((rel, module, source_set, package_parts, text))
+
+    # Markers can come from a base class or a home-made annotation, so resolve those.
+    # Classes are keyed by file path; a base class is found by name, and every file with that name counts.
+    own, parent_of, annotations_used, annotation_defs, by_name, declared_in = {}, {}, {}, {}, {}, {}
+    for rel, _m, _s, _p, text in test_files:
+        key = str(rel)
+        hits = {k for k, pattern in MARKERS.items() if pattern.search(text)}
+        own[key] = hits
+        annotations_used[key] = set(ANNOTATION_USE.findall(text))
+        for decl in ANNOTATION_DECL.findall(text):
+            annotation_defs.setdefault(decl, set()).update(hits)
+        code = strip_java(text, strings=True)
+        declared = CLASS_DECL.findall(code)
+        if declared:
+            cls = rel.stem if rel.stem in declared else declared[0]
+            declared_in[key] = cls
+            by_name.setdefault(cls, []).append(key)
+            ext = EXTENDS.search(code)
+            if ext:
+                parent_of[key] = ext.group(1).split(".")[-1]
+
+    def effective(key, seen=None):
+        seen = seen if seen is not None else set()
+        if key in seen or key not in own:
+            return set()
+        seen.add(key)
+        hits = set(own[key])
+        for used in annotations_used.get(key, ()):
+            hits |= annotation_defs.get(used, set())
+        for parent_key in by_name.get(parent_of.get(key, ""), ()):
+            hits |= effective(parent_key, seen)
+        return hits
+
+    # A test class that checks nothing about the app: no assertion or verification at all, once trivial
+    # ones such as assertTrue(true) are removed. A lone contextLoads test is the usual case.
+    TRIVIAL = re.compile(r"assert(?:True|That)\s*\(\s*true\s*\)(?:\s*\.isTrue\(\))?|assertFalse\s*\(\s*false\s*\)")
+    CHECKS = re.compile(r"\bassert\w*\s*\(|\bverify\w*\s*\(|\.andExpect\s*\(|\.then\(\)|\bexpect\w*\s*\(|\bfail\s*\(|"
+                        r"\.statusCode\s*\(|\.isEqualTo\s*\(|\bthrows\b.*Assertion|\bAssertions\.")
+
+    def never_touches_the_app(text):
+        """A plain unit test that names none of the app's classes checks arithmetic, not the app."""
+        code = re.sub(r"//[^\n]*|/\*.*?\*/|^\s*(?:import|package)\b[^\n]*", "", text, flags=re.S | re.M)
+        return bool(main_types) and not any(re.search(r"\b" + re.escape(name) + r"\b", code) for name in main_types)
+
+    def asserts_nothing(text):
+        code = re.sub(r"//[^\n]*|/\*.*?\*/|^\s*(?:import|package)\b[^\n]*", "", text, flags=re.S | re.M)
+        return not CHECKS.search(TRIVIAL.sub("", code))
+
+    buckets = {k: {"classes": 0, "tests": 0, "examples": [], "hollow": []}
+               for k in ("unit", "component", "contract", "post_deploy", "slice", "spring_other")}
+    for rel, module, source_set, package_parts, text in test_files:
+        tests = len(TEST_METHOD.findall(text))
+        if tests == 0:
+            continue
+        hits = effective(str(rel))
+        if is_post_deploy(module, source_set, package_parts):
+            kind = "post_deploy"
+        else:
+            kind = next((k for k in ("contract", "component", "slice", "spring_other") if k in hits), "unit")
+        bucket = buckets[kind]
+        if asserts_nothing(text) or (kind == "unit" and never_touches_the_app(text)):
+            # Listed, and not counted as a test of this kind: it proves nothing about the app.
+            bucket["hollow"].append(str(rel))
+            continue
+        bucket["classes"] += 1
+        bucket["tests"] += tests
+        if len(bucket["examples"]) < 5:
+            bucket["examples"].append(str(rel))
+
+    # Feature files: post-deploy if they sit in a post-deploy module or folder; component if the
+    # same module starts the app in-process for Cucumber (@CucumberContextConfiguration).
+    # A module that does that AND has @SpringBootTest runs its features in-process whatever the folder
+    # is called, so they are component, with a warning.
+    cucumber_spring_modules = {module for _r, module, _s, _p, text in test_files
+                               if "@CucumberContextConfiguration" in text}
+    spring_boot_test_modules = {module for _r, module, _s, _p, text in test_files if "@SpringBootTest" in text}
+    in_process_modules = cucumber_spring_modules & spring_boot_test_modules
+    features = {k: {"feature_files": 0, "scenarios": 0, "examples": []}
+                for k in ("component", "post_deploy", "unclassified")}
+    for kind in features:
+        features[kind]["warnings"] = []
+    steps_by_folder = {"acceptance": {}, "e2e": {}}
+    misfiled = []
+    single_action_e2e = []
+    reclassified = {}
+    for rel, feature_text in feature_files:
+        feature_tags, scenarios_in_file = parse_feature(feature_text)
+        scenarios = sum(s["runs"] for s in scenarios_in_file)
+        parts = rel.parts
+        module = "/".join(parts[:parts.index("src")]) if "src" in parts else ""
+        looks_post_deploy = bool(POST_DEPLOY_PATH.search(module) or any(post_deploy_name(part) for part in parts[:-1]))
+        if module in in_process_modules:
+            kind = "component"
+            if looks_post_deploy:
+                reclassified.setdefault(module or "(root)", []).append(str(rel))
+        elif looks_post_deploy:
+            kind = "post_deploy"
+        elif module in cucumber_spring_modules or "component" in [part.lower() for part in parts[:-1]] \
+                or "@component" in feature_tags:
+            # Started in-process by Cucumber-Spring, or kept in a component folder, or tagged @component
+            # (an app without Spring, such as a plain Lambda, has no @CucumberContextConfiguration).
+            kind = "component"
+        else:
+            kind = "unclassified"
+        features[kind]["feature_files"] += 1
+        features[kind]["scenarios"] += scenarios
+        for s in scenarios_in_file:
+            if s["outline"] and s["runs"] == 0:
+                features[kind]["warnings"].append(f"{rel}: outline '{s['title']}' has no Examples rows, so it runs 0 scenarios")
+        if kind == "post_deploy":
+            lowered = [part.lower() for part in parts[parts.index("src"):-1]] if "src" in parts else []
+            folder = ("e2e" if {"e2e", "e2etest", "e2etests", "endtoend"} & set(lowered)
+                      else "acceptance" if {"acceptance", "acceptancetest", "acceptancetests"} & set(lowered) else "unsorted")
+            by_folder = features[kind].setdefault("scenarios_by_folder", {"acceptance": 0, "e2e": 0, "unsorted": 0})
+            by_folder[folder] += scenarios
+            if "@single-action" in feature_tags:
+                features[kind]["warnings"].append(
+                    f"{rel}: @single-action on the Feature exempts nothing; tag the scenarios that really are single-action")
+            if folder in steps_by_folder:
+                for s in scenarios_in_file:
+                    steps = tuple(norm_step(t) for _k, t in s["steps"])
+                    if not steps:
+                        continue
+                    # One entry per scenario: its steps, so the same test in both folders can be spotted.
+                    steps_by_folder[folder][steps] = s["title"]
+                    title = s["title"]
+                    actions = count_actions(s["background"]) + count_actions(s["steps"])
+                    # Acceptance: exactly one action. E2E: a journey of two or more.
+                    # Only the harness's own floor scenarios are exempt; anything else in smoke.feature is judged.
+                    is_smoke = steps in SMOKE_STEPS
+                    tagged_single = "@single-action" in s["tags"]
+                    if is_smoke:
+                        features[kind]["smoke_scenarios"] = features[kind].get("smoke_scenarios", 0) + 1
+                    elif folder == "e2e" and actions == 1 and tagged_single:
+                        single_action_e2e.append(title)
+                    elif (folder == "acceptance" and actions != 1) or (folder == "e2e" and actions < 2):
+                        misfiled.append({"folder": folder, "scenario": title, "actions": actions})
+        if len(features[kind]["examples"]) < 5:
+            features[kind]["examples"].append(str(rel))
+    for module, files in sorted(reclassified.items()):
+        features["component"]["warnings"].append(
+            f"{len(files)} feature file(s) in {module} sit under a post-deploy-looking name (for example {files[0]}) but the "
+            "module starts the app in-process (@CucumberContextConfiguration and @SpringBootTest), so they are counted as "
+            "component. If they also run against a deployed service, split them.")
+    features["post_deploy"]["misfiled"] = misfiled
+    features["post_deploy"]["single_action_e2e"] = single_action_e2e
+    features["post_deploy"]["duplicated_in_both"] = sorted(
+        title for steps, title in steps_by_folder["acceptance"].items() if steps in steps_by_folder["e2e"])
+
+    frameworks = sorted(k for k, pattern in BUILD_SIGNALS.items() if pattern.search(build_text))
+    is_maven = any(f.endswith("pom.xml") for f in build_files)
+    is_gradle = any("build.gradle" in f for f in build_files)
+    parent = POM_PARENT.search(build_text)
+    gradle_test_tasks = {a or b or c for a, b, c in GRADLE_TEST_TASK.findall(build_text) if (a or b or c)}
+    # Tasks registered in a loop: ['component', 'contract'].each { type -> tasks.register("${type}Test", Test) ...
+    for names, var in re.findall(r"\[([^\]]+)\]\.each\s*\{\s*(\w+)\s*->", build_text):
+        suffix = re.search(r"tasks\.register\(\s*\"\$\{?" + var + r"\}?(\w*)\"", build_text)
+        if suffix:
+            gradle_test_tasks |= {name.strip(" '\"") + suffix.group(1) for name in names.split(",")}
+    gradle_test_tasks = sorted(gradle_test_tasks)
+
+    contract_framework = ("spring-cloud-contract" if "spring-cloud-contract" in frameworks
+                          else "pact" if "pact" in frameworks else None)
+
+    stages = {
+        "unit": dict(buckets["unit"], tests_found=buckets["unit"]["classes"] > 0),
+        "component": dict(
+            buckets["component"],
+            cucumber=dict(features["component"], spring_configuration=bool(cucumber_spring_modules)),
+            tests_found=bool(buckets["component"]["classes"] or features["component"]["scenarios"]),
+        ),
+        "contract": dict(
+            buckets["contract"],
+            framework=contract_framework,
+            contract_files=len(contract_files),
+            pact_files=len(pact_files),
+            tests_found=bool(buckets["contract"]["classes"] or contract_files or pact_files),
+        ),
+        "post_deploy": dict(
+            buckets["post_deploy"],
+            cucumber=features["post_deploy"],
+            tests_found=bool(buckets["post_deploy"]["classes"] or features["post_deploy"]["scenarios"]),
+        ),
+    }
+
+    result.update({
+        "build_tool": "maven" if is_maven else "gradle" if is_gradle else None,
+        "modules": sorted(modules),
+        "maven_parent": parent.group(1) if parent else None,
+        "gradle_test_tasks": gradle_test_tasks,
+        "frameworks": frameworks,
+        "stages": stages,
+        "other_tests": {"slice": buckets["slice"], "spring_other": buckets["spring_other"],
+                        "unclassified_features": features["unclassified"]},
+        "contract_role": {
+            "provides": {k: main_counts[k] for k in ("rest_endpoints", "message_publishers")},
+            "consumes": {k: main_counts[k] for k in ("http_clients", "message_listeners")},
+        },
+        # How the app's work is started. No HTTP endpoints means after-deploy tests have no way in.
+        "started_by": {"http_endpoints": main_counts["rest_endpoints"],
+                       "message_listeners": main_counts["message_listeners"],
+                       "scheduled_jobs": main_counts["scheduled_jobs"],
+                       # A Lambda handler; one that takes an API Gateway or load-balancer event is reached over HTTP.
+                       "lambda_handlers": main_counts["lambda_handlers"],
+                       "lambda_handlers_behind_http": main_counts["lambda_http_handlers"]},
+        "spinnaker_files": sorted(spinnaker)[:20],
+    })
+    return result, jenkinsfiles, repo
+
+
+def known(value, text):
+    """True if the text carries this whole value: COMPONENT is not found inside COMPONENT_TEST."""
+    return bool(re.search(r"(?<![A-Za-z0-9_])" + re.escape(value) + r"(?![A-Za-z0-9_])", text))
+
+
+def strip_pipeline_comments(text):
+    """Blank block comments, whole-line comments and trailing // comments; line numbers do not move."""
+    text = re.sub(r"/\*.*?\*/", lambda m: re.sub(r"[^\n]", "", m.group(0)), text, flags=re.S)
+    lines = []
+    for line in text.splitlines():
+        if line.lstrip().startswith(("//", "#")):
+            lines.append("")
+        else:
+            lines.append(re.sub(r"(?<=\s)//.*$", "", line))
+    return lines
+
+
+def statement(lines, i):
+    """The call that starts on line i, joined across lines while its brackets are open or it ends in a backslash."""
+    out = lines[i]
+    depth = out.count("(") - out.count(")")
+    j = i
+    while (depth > 0 or out.rstrip().endswith("\\")) and j + 1 < len(lines) and j - i < 12:
+        j += 1
+        out += " " + lines[j].strip()
+        depth = out.count("(") - out.count(")")
+    return out
+
+
+# Used when no --upload-pattern is given: any step whose name contains "upload" or "publish",
+# except common Jenkins steps that publish reports rather than test results for credit.
+DEFAULT_UPLOAD = (r"\b(?!publishHTML\b|publishChecks\b|publishCoverage\b)"
+                  r"[A-Za-z_][\w.]*(?:upload|publish)\w*")
+
+
+def scan_pipelines(jenkinsfiles, repo, upload_pattern, type_strings):
+    out = []
+    for path in sorted(jenkinsfiles):
+        text = read(path)
+        lines = strip_pipeline_comments(text)
+        # Values named only in comments do not count as being in the pipeline.
+        code = "\n".join(lines)
+        uploads = [(n, line) for n, line in enumerate(lines, 1) if upload_pattern.search(line)]
+        out.append({
+            "file": str(path.relative_to(repo)),
+            "libraries": LIBRARY.findall(code),
+            "stages": STAGE.findall(code),
+            "upload_lines": [{"line": n, "text": line.strip()[:200]} for n, line in uploads][:30],
+            # Whole values only: COMPONENT must not be found inside COMPONENT_TEST.
+            # Stages that live in a shared library cannot be seen from here: read the library.
+            "stages_defined_in_library": bool(LIBRARY.findall(code)) and not STAGE.findall(code),
+            # Upload calls that carry none of the known type values (read across lines): the usual wiring fault.
+            "upload_lines_without_a_known_type": [line.strip()[:200] for n, line in uploads
+                                                  if type_strings and not any(known(t, statement(lines, n - 1))
+                                                                              for t in type_strings)],
+            "type_strings_found": [t for t in type_strings if known(t, code)],
+        })
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("repos", nargs="+")
+    parser.add_argument("--upload-pattern", default=None)
+    parser.add_argument("--type-strings", default="")
+    args = parser.parse_args()
+
+    guessed = args.upload_pattern is None
+    upload_pattern = re.compile(DEFAULT_UPLOAD if guessed else args.upload_pattern, re.I)
+    type_strings = [t.strip() for t in args.type_strings.split(",") if t.strip()]
+
+    results = []
+    for repo in args.repos:
+        scanned = scan(repo)
+        if isinstance(scanned, dict):
+            results.append(scanned)
+            continue
+        result, jenkinsfiles, root = scanned
+        result["pipelines"] = scan_pipelines(jenkinsfiles, root, upload_pattern, type_strings)
+        # A guessed pattern can miss the real upload step or catch other steps: say so.
+        result["upload_pattern"] = {"pattern": upload_pattern.pattern, "guessed": guessed}
+        results.append(result)
+    json.dump(results, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+
+
+if __name__ == "__main__":
+    main()
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FINISH files=65 @@@
+@@@ SKILL-BUNDLE PART 5 of 5 END @@@

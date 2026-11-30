@@ -1,0 +1,1991 @@
+@@@ SKILL-BUNDLE PART 3 of 5 @@@
+# Part 3 of 5 of the test-stage-credit skill. Save as test-stage-credit-part-03-of-05.txt. Do not edit.
+            return beans -> DEPENDENCIES.all().forEach(dependency -> dependency.replaceTheAppsBeans(beans));
+        }
+    }
+
+    @Before
+    public void startFromNothing() {
+        DEPENDENCIES.all().forEach(Dependency::reset);
+    }
+
+    /**
+     * Checks each dependency for what the scenario did not allow for. When the scenario failed, for any reason,
+     * attaches what each dependency saw and what the app last answered, so the report says what happened
+     * without a re-run: the calls each API received, the rows in the database, the last answers.
+     */
+    @After
+    public void nothingUnexpectedHappened(Scenario scenario) {
+        RuntimeException unexpectedRuntime = null;
+        AssertionError unexpected = null;
+        try {
+            DEPENDENCIES.all().forEach(Dependency::check);
+        } catch (AssertionError e) {
+            unexpected = e;
+        } catch (RuntimeException e) {
+            unexpectedRuntime = e;
+        }
+        if (scenario.isFailed() || unexpected != null || unexpectedRuntime != null) {
+            attachWhatHappened(scenario);
+        }
+        if (unexpected != null) {
+            throw unexpected;
+        }
+        if (unexpectedRuntime != null) {
+            throw unexpectedRuntime;
+        }
+    }
+
+    private void attachWhatHappened(Scenario scenario) {
+        StringBuilder report = new StringBuilder("The app, as this scenario saw it:\n").append(context.describe());
+        for (Dependency dependency : DEPENDENCIES.all()) {
+            String seen = dependency.describe();
+            if (seen != null && !seen.isEmpty()) {
+                report.append("\n\n").append(seen);
+            }
+        }
+        scenario.attach(report.toString(), "text/plain", "what the app and its dependencies saw");
+        scenario.log(report.toString());   // the console report shows log output but not attachments
+    }
+}
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=assets/harness/component/Dependencies.java bytes=2597 sha256=f860d64afd71f18cbbcd81e3b3f8ce4f763bc7d2a00eda0837516e36b3a7cfac final_newline=yes @@@
+// test-credit harness v2
+package com.example.app.component;
+
+import com.example.app.component.dependencies.ApiDependency;
+import com.example.app.component.dependencies.Dependency;
+import com.example.app.component.dependencies.PostgresDependency;
+import com.example.app.component.dependencies.S3Dependency;
+import java.util.List;
+
+/**
+ * Everything this app depends on outside itself, as the component scenarios see it. Step classes ask for
+ * it with @Autowired and name what they want: dependencies.billing(), dependencies.s3(), dependencies.db().
+ *
+ * <p>ADAPT: this is the only component harness file that differs from app to app. List this app's own
+ * dependencies here, each with a field, a method named after it, and a line in all(). Take out one the app
+ * does not have: its field, its method, its line in all(), and its class files in the dependencies package
+ * (S3Dependency and InMemoryS3 for S3, PostgresDependency or SqlDatabaseDependency for the database). Do not
+ * add a library to the app just to make an unused class compile. Keep the examples in this comment in step
+ * with what the app really has. Add a new kind as a class in the dependencies package, in the same shape as
+ * the others; the optional ones (login, Kafka, a clock) are in component-optional.
+ */
+public final class Dependencies {
+
+    // ADAPT: each HTTP service this app calls: a name for the failure report, and the property the app reads
+    // its address from. These two are examples. Give each its own field and method, named after the service.
+    private final ApiDependency billing = new ApiDependency("billing", "billing.base-url");
+    private final ApiDependency customers = new ApiDependency("customers", "customers.base-url");
+
+    private final S3Dependency s3 = new S3Dependency();
+
+    // ADAPT: the database this app really uses. PostgreSQL: PostgresDependency, a real server in the test's
+    // JVM (list lookup tables that migrations fill as constructor arguments). Anything else
+    // (Oracle, MSSQLServer, MySQL): SqlDatabaseDependency("<H2 mode>") instead, and change the type below.
+    // For a database that is not relational, write a class in the same shape.
+    private final PostgresDependency db = new PostgresDependency();
+
+    public ApiDependency billing() {
+        return billing;
+    }
+
+    public ApiDependency customers() {
+        return customers;
+    }
+
+    public S3Dependency s3() {
+        return s3;
+    }
+
+    public PostgresDependency db() {
+        return db;
+    }
+
+    List<Dependency> all() {
+        return List.of(billing, customers, s3, db);
+    }
+}
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=assets/harness/component/RunComponentIT.java bytes=1190 sha256=832e9d12f04132b90866510e978db64b47c95df24df7635ee19ff0a92363b4b1 final_newline=yes @@@
+// test-credit harness v2
+package com.example.app.component;
+
+import static io.cucumber.junit.platform.engine.Constants.GLUE_PROPERTY_NAME;
+import static io.cucumber.junit.platform.engine.Constants.PLUGIN_PROPERTY_NAME;
+
+import org.junit.platform.suite.api.ConfigurationParameter;
+import org.junit.platform.suite.api.IncludeEngines;
+import org.junit.platform.suite.api.SelectClasspathResource;
+import org.junit.platform.suite.api.Suite;
+
+/**
+ * Runs every feature file under src/test/resources/features/component.
+ *
+ * <p>Two things make the build put these results in the component folder and nowhere else. Do not
+ * change either without changing the build setup to match:
+ * the class name ends in IT, so the unit test run does not pick it up; and every feature file starts
+ * with the tag @component, which is what the component test run selects on.
+ *
+ * <p>ADAPT: the glue package, to this app's component package.
+ */
+@Suite
+@IncludeEngines("cucumber")
+@SelectClasspathResource("features/component")
+@ConfigurationParameter(key = GLUE_PROPERTY_NAME, value = "com.example.app.component")
+@ConfigurationParameter(key = PLUGIN_PROPERTY_NAME, value = "pretty")
+class RunComponentIT {
+}
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=assets/harness/component/ScenarioContext.java bytes=5974 sha256=39849f6ed0ce7a32db75f93cd045befeb3ccaf5c82b4cd57f96e6132e6117066 final_newline=yes @@@
+// test-credit harness v2
+package com.example.app.component;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.MissingNode;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+
+/**
+ * What one scenario knows: the answers the app gave it, the caller's token, and the ids it has given names
+ * ("claim A" is this id). Cucumber makes a new one for each scenario, so nothing leaks from one scenario to
+ * the next, and every step class of the scenario shares the same one. Steps ask for it with @Autowired.
+ *
+ * <p>It is registered in ComponentTestConfiguration with @Bean @ScenarioScope, never with @Component: a scanned
+ * class would also be found by the team's other @SpringBootTest tests, which have no scenario.
+ *
+ * <p>Methods only, no public fields, and no final methods. Spring hands steps a proxy of this class, and a
+ * public field read through the proxy is the proxy's own empty copy, not the scenario's (it was seen to leak
+ * state between scenarios). The class must stay non-final with a constructor that takes no arguments.
+ *
+ * <p>The scope belongs to the thread that runs the steps. Code that runs on another thread, such as
+ * Awaitility's default polling thread, cannot see it; ComponentTestConfiguration therefore tells Awaitility to
+ * poll in the calling thread. Anything else a step starts on its own thread must be handed what it needs.
+ */
+public class ScenarioContext {
+
+    private static final ObjectMapper JSON = new ObjectMapper();
+
+    private final List<Answer> answers = new ArrayList<>();
+    private final Map<String, String> ids = new LinkedHashMap<>();
+    private String token;
+
+    // ---- who is calling ----
+
+    /** Calls to the app from now on carry this bearer token. */
+    public void signedInWith(String token) {
+        this.token = token;
+    }
+
+    /** Calls to the app from now on carry no token. */
+    public void signedOut() {
+        this.token = null;
+    }
+
+    /** The caller's token, or null for none. */
+    public String token() {
+        return token;
+    }
+
+    // ---- what the app answered ----
+
+    /** Written by AppClient after every call. */
+    public void record(Answer answer) {
+        answers.add(answer);
+    }
+
+    /** The app's last answer. Fails if the scenario has not called the app yet. */
+    public Answer answer() {
+        if (answers.isEmpty()) {
+            throw new AssertionError("The scenario has not called the app yet, so there is no answer to look at");
+        }
+        return answers.get(answers.size() - 1);
+    }
+
+    /** Every answer in this scenario, oldest first. */
+    public List<Answer> answers() {
+        return List.copyOf(answers);
+    }
+
+    /** The status of the last answer. */
+    public int status() {
+        return answer().status();
+    }
+
+    /** The last answer's body as JSON: read with json().path("id").asText(). An empty body gives a missing node. */
+    public JsonNode json() {
+        return answer().json();
+    }
+
+    /** The last answer's header, or null. */
+    public String header(String name) {
+        return answer().header(name);
+    }
+
+    // ---- named ids ----
+
+    /** Gives an id a name for later steps: remember("claim A", id). */
+    public void remember(String name, Object id) {
+        ids.put(name, String.valueOf(id));
+    }
+
+    /** The id behind a name. Fails, naming the names there are, if no step remembered it. */
+    public String id(String name) {
+        String id = ids.get(name);
+        if (id == null) {
+            throw new IllegalArgumentException("Nothing called \"" + name + "\" was set up by a step. It has: " + ids.keySet());
+        }
+        return id;
+    }
+
+    /** The id behind a name, as a UUID. */
+    public UUID uuid(String name) {
+        return UUID.fromString(id(name));
+    }
+
+    /** The id behind a name, as a number. */
+    public long number(String name) {
+        return Long.parseLong(id(name));
+    }
+
+    /** For the failure report. */
+    public String describe() {
+        StringBuilder text = new StringBuilder("names: " + ids);
+        text.append("\ncalls to the app: ").append(answers.size());
+        for (Answer answer : answers) {
+            text.append("\n  ").append(answer);
+        }
+        return text.toString();
+    }
+
+    /** One answer from the app, with the request that led to it. A plain value: no HTTP library types. */
+    public static final class Answer {
+
+        private final String request;
+        private final int status;
+        private final Map<String, String> headers;
+        private final String body;
+
+        public Answer(String request, int status, Map<String, String> headers, String body) {
+            this.request = request;
+            this.status = status;
+            this.headers = headers;
+            this.body = body == null ? "" : body;
+        }
+
+        public int status() {
+            return status;
+        }
+
+        /** The body as text. */
+        public String text() {
+            return body;
+        }
+
+        /** The body as JSON. An empty body gives a missing node, whose path(...) is safe to call. */
+        public JsonNode json() {
+            if (body.isBlank()) {
+                return MissingNode.getInstance();
+            }
+            try {
+                return JSON.readTree(body);
+            } catch (Exception e) {
+                throw new AssertionError("The app's answer to " + request + " is not JSON: " + body, e);
+            }
+        }
+
+        /** The first value of a header, whatever its capitalisation, or null. */
+        public String header(String name) {
+            return headers.get(name.toLowerCase(Locale.ROOT));
+        }
+
+        @Override
+        public String toString() {
+            return request + " -> " + status + (body.isEmpty() ? "" : " " + body);
+        }
+    }
+}
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=assets/harness/component/TheAppsOwnSettings.java bytes=4714 sha256=659d391d36d355edee0f8d4f74fa80128b2e64a5564ffecd1127ce2437261b5b final_newline=yes @@@
+// test-credit harness v2
+package com.example.app.component;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import org.springframework.boot.env.PropertiesPropertySourceLoader;
+import org.springframework.boot.env.PropertySourceLoader;
+import org.springframework.boot.env.YamlPropertySourceLoader;
+import org.springframework.context.ApplicationContextInitializer;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.core.env.MutablePropertySources;
+import org.springframework.core.env.PropertySource;
+import org.springframework.core.io.UrlResource;
+
+/**
+ * Makes the component run use the app's own settings file, src/main/resources/application.yml (or
+ * .yaml/.properties), even when the app has a test copy with the same name in src/test/resources.
+ *
+ * <p>Spring Boot reads only the first application.yml on the classpath, and test resources come first, so a
+ * test copy hides the real one completely: the component run would use the team's test settings and lose
+ * every production setting that file leaves out, such as timeouts and size limits. When that happens,
+ * this puts the real file back in the test copy's place, for the component run only; the team's own tests
+ * still read their copy. With no test copy it does nothing.
+ *
+ * <p>What the component run changes is listed in one place, on ComponentTestConfiguration, and the
+ * addresses of the stand-ins come from Dependencies. Both win over anything in the file.
+ *
+ * <p>Nothing to adapt. Sections of the file that apply only to a profile are left out, as Spring Boot would
+ * leave them out with no profile active.
+ */
+public final class TheAppsOwnSettings implements ApplicationContextInitializer<ConfigurableApplicationContext> {
+
+    private static final List<String> FILES = List.of("application.yml", "application.yaml", "application.properties");
+
+    @Override
+    public void initialize(ConfigurableApplicationContext context) {
+        MutablePropertySources sources = context.getEnvironment().getPropertySources();
+        for (String file : FILES) {
+            URL real = realFileHiddenByATestCopy(file);
+            if (real == null) {
+                continue;
+            }
+            String testCopy = sources.stream().map(PropertySource::getName)
+                    .filter(name -> name.contains("[" + file + "]")).findFirst().orElse(null);
+            List<PropertySource<?>> loaded = load(file, real);
+            if (testCopy == null) {
+                loaded.forEach(sources::addLast);
+                continue;
+            }
+            for (int i = loaded.size() - 1; i >= 0; i--) {
+                sources.addAfter(testCopy, loaded.get(i));
+            }
+            sources.remove(testCopy);
+        }
+    }
+
+    /** The main copy of the file, if a copy in the test output hides it; otherwise null. */
+    private static URL realFileHiddenByATestCopy(String file) {
+        try {
+            List<URL> copies = new ArrayList<>();
+            for (URL url : Collections.list(TheAppsOwnSettings.class.getClassLoader().getResources(file))) {
+                if ("file".equals(url.getProtocol())) {
+                    copies.add(url);   // folders of this module; a library's own file inside a jar is not the app's
+                }
+            }
+            boolean hidden = copies.stream().anyMatch(TheAppsOwnSettings::isTestOutput);
+            return hidden ? copies.stream().filter(url -> !isTestOutput(url)).findFirst().orElse(null) : null;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static boolean isTestOutput(URL url) {
+        String path = url.getPath();
+        return path.contains("/test-classes/") || path.contains("/resources/test/") || path.contains("/classes/java/test/");
+    }
+
+    private static List<PropertySource<?>> load(String file, URL url) {
+        PropertySourceLoader loader = file.endsWith(".properties") ? new PropertiesPropertySourceLoader()
+                : new YamlPropertySourceLoader();
+        try {
+            List<PropertySource<?>> kept = new ArrayList<>();
+            for (PropertySource<?> document : loader.load("The app's own " + file + " (" + url + ")", new UrlResource(url))) {
+                if (document.getProperty("spring.config.activate.on-profile") == null
+                        && document.getProperty("spring.profiles") == null) {
+                    kept.add(document);
+                }
+            }
+            return kept;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+}
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=assets/harness/component/dependencies/ApiDependency.java bytes=7441 sha256=8b28cb4835e84a0f0e1f3229f5022a3b80b1fd9eb5cfad5d590ecf40b8304733 final_newline=yes @@@
+// test-credit harness v2
+package com.example.app.component.dependencies;
+
+import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
+import static com.github.tomakehurst.wiremock.client.WireMock.any;
+import static com.github.tomakehurst.wiremock.client.WireMock.anyUrl;
+import static com.github.tomakehurst.wiremock.client.WireMock.request;
+import static com.github.tomakehurst.wiremock.client.WireMock.requestedFor;
+import static com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo;
+import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.options;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.tomakehurst.wiremock.WireMockServer;
+import com.github.tomakehurst.wiremock.client.ScenarioMappingBuilder;
+import com.github.tomakehurst.wiremock.http.Fault;
+import com.github.tomakehurst.wiremock.stubbing.Scenario;
+import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
+import com.github.tomakehurst.wiremock.verification.LoggedRequest;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.Collectors;
+import org.springframework.test.context.DynamicPropertyRegistry;
+
+/** One HTTP service this app calls, replaced by a WireMock server. */
+public final class ApiDependency implements Dependency {
+
+    private final String name;
+    private final String addressProperty;
+
+    // Plain-text HTTP/2 is off: Spring's RestClient on the JDK HTTP client fails against WireMock with it on.
+    private final WireMockServer server = new WireMockServer(options().dynamicPort().http2PlainDisabled(true));
+
+    public ApiDependency(String name, String addressProperty) {
+        this.name = name;
+        this.addressProperty = addressProperty;
+        server.start();
+    }
+
+    /** The WireMock server itself. Use it the normal way: server().stubFor(...), server().verify(...). */
+    public WireMockServer server() {
+        return server;
+    }
+
+    // ---- helpers ----
+
+    /** Every call fails the way a service that is really down does: the connection is dropped before any answer. */
+    public void isDown() {
+        server.stubFor(any(anyUrl()).willReturn(aResponse().withFault(Fault.CONNECTION_RESET_BY_PEER)));
+    }
+
+    /** Every call is answered 503, as by a service or gateway that is up but cannot serve. */
+    public void isUnavailable() {
+        server.stubFor(any(anyUrl()).willReturn(aResponse().withStatus(503)));
+    }
+
+    /** Every call answers only after a delay. Use one longer than the app's timeout. */
+    public void isSlow(int milliseconds) {
+        server.stubFor(any(anyUrl()).willReturn(aResponse().withStatus(200).withFixedDelay(milliseconds)));
+    }
+
+    /** Answers with each status in turn, then keeps giving the last one: answersInOrder("POST", "/charges", 503, 503, 201). */
+    public void answersInOrder(String method, String path, int... statuses) {
+        String scenario = method + " " + path;
+        for (int i = 0; i < statuses.length; i++) {
+            ScenarioMappingBuilder stub = request(method, urlPathEqualTo(path)).inScenario(scenario)
+                    .whenScenarioStateIs(i == 0 ? Scenario.STARTED : "answer " + i)
+                    .willReturn(aResponse().withStatus(statuses[i]));
+            server.stubFor(i < statuses.length - 1 ? stub.willSetStateTo("answer " + (i + 1)) : stub);
+        }
+    }
+
+    /** The calls of this kind the app made. Fails if there were none. */
+    public Received received(String method, String path) {
+        List<LoggedRequest> calls = server.findAll(requestedFor(method, urlPathEqualTo(path)));
+        if (calls.isEmpty()) {
+            throw new AssertionError(name + " never received " + method + " " + path + ". It received: " + everyCall());
+        }
+        return new Received(calls);
+    }
+
+    /** Fails unless the app made no call to this service at all. */
+    public void receivedNothing() {
+        if (!everyCall().isEmpty()) {
+            throw new AssertionError(name + " should not have been called, but received: " + everyCall());
+        }
+    }
+
+    public static final class Received {
+
+        private final List<LoggedRequest> calls;
+
+        private Received(List<LoggedRequest> calls) {
+            this.calls = calls;
+        }
+
+        public int times() {
+            return calls.size();
+        }
+
+        /** What the app sent on the most recent call, as JSON. */
+        public JsonNode json() {
+            return json(calls.size() - 1);
+        }
+
+        /** What the app sent on each call, oldest first, as JSON: for an app that calls several times. */
+        public List<JsonNode> allJson() {
+            List<JsonNode> bodies = new ArrayList<>();
+            for (int i = 0; i < calls.size(); i++) {
+                bodies.add(json(i));
+            }
+            return bodies;
+        }
+
+        private JsonNode json(int index) {
+            String body = calls.get(index).getBodyAsString();
+            try {
+                return new ObjectMapper().readTree(body);
+            } catch (Exception e) {
+                throw new AssertionError("The app did not send JSON: " + body, e);
+            }
+        }
+    }
+
+    // ---- for the harness ----
+
+    public String name() {
+        return name;
+    }
+
+    @Override
+    public void pointTheAppAtIt(DynamicPropertyRegistry registry) {
+        registry.add(addressProperty, server::baseUrl);
+    }
+
+    @Override
+    public void reset() {
+        server.resetAll();
+    }
+
+    /** A call the scenario never said how to answer is a forgotten Given, and can pass for the wrong reason. */
+    @Override
+    public void check() {
+        List<String> unanswered = server.findAllUnmatchedRequests().stream().map(ApiDependency::describe).collect(Collectors.toList());
+        if (!unanswered.isEmpty()) {
+            throw new AssertionError(name + " was called, but the scenario never said how it should answer: "
+                    + unanswered + ". Add a Given step that sets this up.");
+        }
+    }
+
+    /** Every call this service received, oldest first: method, URL, body, and whether a stub answered it. */
+    @Override
+    public String describe() {
+        List<ServeEvent> events = new ArrayList<>(server.getAllServeEvents());
+        java.util.Collections.reverse(events);   // WireMock lists the newest first
+        StringBuilder text = new StringBuilder(name + " (API) received " + events.size() + " call(s):");
+        for (ServeEvent event : events) {
+            LoggedRequest call = event.getRequest();
+            text.append("\n  ").append(call.getMethod()).append(' ').append(call.getUrl())
+                    .append(!event.getWasMatched() ? "  -> NO STUB MATCHED"
+                            : event.getResponseDefinition().getFault() != null ? "  -> " + event.getResponseDefinition().getFault()
+                            : "  -> " + event.getResponse().getStatus());
+            String body = call.getBodyAsString();
+            if (body != null && !body.isEmpty()) {
+                text.append("\n    body: ").append(body);
+            }
+        }
+        return text.toString();
+    }
+
+    private List<String> everyCall() {
+        return server.findAll(requestedFor("ANY", anyUrl())).stream().map(ApiDependency::describe).collect(Collectors.toList());
+    }
+
+    private static String describe(LoggedRequest call) {
+        return call.getMethod() + " " + call.getUrl();
+    }
+}
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=assets/harness/component/dependencies/Dependency.java bytes=2839 sha256=cc44224fc4b2380956c0b6fded801ca131e1c541d675a204e89bed5f58f3f0c6 final_newline=yes @@@
+// test-credit harness v2
+package com.example.app.component.dependencies;
+
+import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
+import org.springframework.beans.factory.support.AbstractBeanDefinition;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
+import org.springframework.test.context.DynamicPropertyRegistry;
+
+/** What every dependency does for the harness. Each one adds its own real tool and helpers on top. */
+public interface Dependency {
+
+    /** Tell the app where this is, in place of the real thing's address. */
+    default void pointTheAppAtIt(DynamicPropertyRegistry registry) {
+    }
+
+    /** Take the place of the beans the app would otherwise build for the real thing. */
+    default void replaceTheAppsBeans(ConfigurableListableBeanFactory beans) {
+    }
+
+    /** Back to empty. Runs before each scenario. */
+    void reset();
+
+    /** Fail the scenario if something happened that it did not allow for. Runs after each scenario. */
+    default void check() {
+    }
+
+    /**
+     * What this dependency saw during the scenario, as plain text, for the failure report: the calls an API
+     * received, the rows a database holds. The harness attaches it to a scenario that failed. Empty means
+     * there is nothing worth showing.
+     */
+    default String describe() {
+        return "";
+    }
+
+    /** Gives the app this object for every bean of the type it defines. The real ones are never built. */
+    static <T> void replaceBeansOfType(ConfigurableListableBeanFactory beans, Class<T> type, T replacement) {
+        String[] names = beans.getBeanNamesForType(type, true, false);
+        if (names.length == 0) {
+            throw new IllegalStateException("The app defines no bean of type " + type.getSimpleName()
+                    + ", so there is nothing to replace. If the app builds one inside a class, make it a bean."
+                    + " If the app does not use one, take it out of Dependencies.");
+        }
+        for (String name : names) {
+            ((AbstractBeanDefinition) beans.getBeanDefinition(name)).setInstanceSupplier(() -> replacement);
+        }
+    }
+
+    /**
+     * Empties every Spring cache the app has. A database reset reuses ids, so a cached lookup would return
+     * the previous scenario's object. Does nothing if the app has no CacheManager.
+     */
+    static void clearSpringCaches(ConfigurableListableBeanFactory beans) {
+        if (beans == null) {
+            return;
+        }
+        for (CacheManager manager : beans.getBeansOfType(CacheManager.class).values()) {
+            for (String name : manager.getCacheNames()) {
+                Cache cache = manager.getCache(name);
+                if (cache != null) {
+                    cache.clear();
+                }
+            }
+        }
+    }
+}
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=assets/harness/component/dependencies/InMemoryS3.java bytes=8228 sha256=84b5d917826b0d3ab55a97c96abae766c03d41f416981f1bc54ce47d57718779 final_newline=yes @@@
+// test-credit harness v2
+package com.example.app.component.dependencies;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.core.sync.ResponseTransformer;
+import software.amazon.awssdk.http.AbortableInputStream;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
+import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectResponse;
+import software.amazon.awssdk.services.s3.model.S3Exception;
+import software.amazon.awssdk.services.s3.model.S3Object;
+
+/**
+ * An S3Client that keeps everything in memory. Used through S3Dependency.
+ *
+ * <p>It handles put, get, head, delete and list, in each of the SDK's ways of calling them (bytes, stream,
+ * file). Any other operation throws UnsupportedOperationException, so a gap shows up at once: add the
+ * operation here when an app needs it.
+ *
+ * <p>Enough of S3's behaviour is copied that common app code takes the same branch as against the real
+ * thing: a missing key throws NoSuchKeyException with status 404 and error code NoSuchKey, objects carry
+ * lastModified, eTag and contentLength, and a listing honours maxKeys (and continues from its token).
+ * Delimiters, versions, copy and multipart are not here.
+ */
+final class InMemoryS3 implements S3Client {
+
+    private final Map<String, Map<String, Stored>> buckets = new ConcurrentHashMap<>();
+    private volatile boolean down;
+
+    @Override
+    public PutObjectResponse putObject(PutObjectRequest request, RequestBody body) {
+        failIfDown();
+        try (InputStream in = body.contentStreamProvider().newStream()) {
+            Stored stored = new Stored(in.readAllBytes());
+            objects(request.bucket()).put(request.key(), stored);
+            return PutObjectResponse.builder().eTag(stored.eTag).build();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    @Override
+    public <T> T getObject(GetObjectRequest request, ResponseTransformer<GetObjectResponse, T> transformer) {
+        failIfDown();
+        Stored stored = find(request.bucket(), request.key());
+        GetObjectResponse response = GetObjectResponse.builder().contentLength((long) stored.bytes.length)
+                .eTag(stored.eTag).lastModified(stored.lastModified).build();
+        try {
+            return transformer.transform(response, AbortableInputStream.create(new ByteArrayInputStream(stored.bytes)));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    @Override
+    public HeadObjectResponse headObject(HeadObjectRequest request) {
+        failIfDown();
+        Stored stored = find(request.bucket(), request.key());
+        return HeadObjectResponse.builder().contentLength((long) stored.bytes.length)
+                .eTag(stored.eTag).lastModified(stored.lastModified).build();
+    }
+
+    @Override
+    public DeleteObjectResponse deleteObject(DeleteObjectRequest request) {
+        failIfDown();
+        objects(request.bucket()).remove(request.key());
+        return DeleteObjectResponse.builder().build();
+    }
+
+    @Override
+    public ListObjectsV2Response listObjectsV2(ListObjectsV2Request request) {
+        failIfDown();
+        String prefix = request.prefix() == null ? "" : request.prefix();
+        String after = request.continuationToken() != null ? request.continuationToken() : request.startAfter();
+        int max = request.maxKeys() == null ? 1000 : request.maxKeys();
+        List<S3Object> contents = new ArrayList<>();
+        boolean truncated = false;
+        Map<String, Stored> bucket = objects(request.bucket());
+        synchronized (bucket) {   // a synchronized map must be locked by hand while it is walked
+            for (Map.Entry<String, Stored> entry : bucket.entrySet()) {
+                if (!entry.getKey().startsWith(prefix) || (after != null && entry.getKey().compareTo(after) <= 0)) {
+                    continue;
+                }
+                if (contents.size() == max) {
+                    truncated = true;
+                    break;
+                }
+                Stored stored = entry.getValue();
+                contents.add(S3Object.builder().key(entry.getKey()).size((long) stored.bytes.length)
+                        .eTag(stored.eTag).lastModified(stored.lastModified).build());
+            }
+        }
+        // The continuation token is simply the last key returned.
+        return ListObjectsV2Response.builder().contents(contents).keyCount(contents.size()).maxKeys(max).isTruncated(truncated)
+                .nextContinuationToken(truncated ? contents.get(contents.size() - 1).key() : null).build();
+    }
+
+    @Override
+    public String serviceName() {
+        return "s3";
+    }
+
+    @Override
+    public void close() {
+        // nothing to release
+    }
+
+    // ---- for S3Dependency ----
+
+    List<String> keys(String bucket) {
+        Map<String, Stored> objects = objects(bucket);
+        synchronized (objects) {
+            return List.copyOf(objects.keySet());
+        }
+    }
+
+    void clear() {
+        buckets.clear();
+    }
+
+    String describe() {
+        StringBuilder text = new StringBuilder("S3 (in memory)" + (down ? ", told to fail every call" : "") + ":");
+        buckets.forEach((bucket, objects) -> {
+            synchronized (objects) {
+                text.append("\n  bucket ").append(bucket).append(": ").append(objects.keySet());
+            }
+        });
+        return text.toString();
+    }
+
+    void down(boolean isDown) {
+        this.down = isDown;
+    }
+
+    private void failIfDown() {
+        if (down) {
+            throw S3Exception.builder().statusCode(503).message("Service Unavailable (the scenario said S3 is down)").build();
+        }
+    }
+
+    private Map<String, Stored> objects(String bucket) {
+        return buckets.computeIfAbsent(bucket, name -> java.util.Collections.synchronizedMap(new TreeMap<>()));
+    }
+
+    private Stored find(String bucket, String key) {
+        Stored stored = objects(bucket).get(key);
+        if (stored == null) {
+            String message = "The specified key does not exist. (" + key + " in bucket " + bucket + ")";
+            throw NoSuchKeyException.builder().statusCode(404).message(message)
+                    .awsErrorDetails(AwsErrorDetails.builder().errorCode("NoSuchKey").errorMessage(message).serviceName("S3").build())
+                    .build();
+        }
+        return stored;
+    }
+
+    /** One object: its bytes, and the metadata a real bucket would report. */
+    private static final class Stored {
+        final byte[] bytes;
+        final Instant lastModified = Instant.now();
+        final String eTag;
+
+        Stored(byte[] bytes) {
+            this.bytes = bytes;
+            this.eTag = "\"" + md5Hex(bytes) + "\"";   // what S3 reports for an ordinary upload
+        }
+
+        private static String md5Hex(byte[] bytes) {
+            try {
+                return String.format("%032x", new java.math.BigInteger(1, java.security.MessageDigest.getInstance("MD5").digest(bytes)));   // keeps leading zeros
+            } catch (java.security.NoSuchAlgorithmException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+    }
+}
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=assets/harness/component/dependencies/PostgresDependency.java bytes=7998 sha256=958a143207c8d72adce8e9a2392ab28bd87f7ae0a53dd8ead1a96274b4494efa final_newline=yes @@@
+// test-credit harness v2
+package com.example.app.component.dependencies;
+
+import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.stream.Collectors;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.DynamicPropertyRegistry;
+
+/**
+ * A real PostgreSQL, started inside the test's own JVM from the binaries in the
+ * io.zonky.test:embedded-postgres library. No Docker, and no imitation: the app's Flyway or Liquibase
+ * migrations run on it as in production, and the app's own spring.jpa.hibernate.ddl-auto is kept. Steps
+ * normally read and write through the app's own repositories; jdbc() is for the rare table that has none.
+ *
+ * <p>Which database class to use: this one for an app whose production database is PostgreSQL;
+ * SqlDatabaseDependency (H2) only for an app whose database is not PostgreSQL, where no real engine runs
+ * without Docker.
+ *
+ * <p>Which PostgreSQL: the major version comes from the io.zonky.test.postgres:embedded-postgres-binaries-bom
+ * version pinned in the app's build (16.9.0 in the build examples, so PostgreSQL 16). To change it, change
+ * that one version to another from the same line, such as 15.14.0, and match the major version of the
+ * app's production database (for example the RDS engine version). The library itself does not decide it.
+ *
+ * <p>Each run starts its own server in its own temporary data directory on a free port, and removes both when
+ * the JVM ends, so two builds on one machine never clash. It listens on localhost only.
+ *
+ * <p>It replaces the app's Spring Boot datasource url, user and password. An app that gives Flyway or
+ * Liquibase a url or user of their own (spring.flyway.url, spring.liquibase.url) has to have those two
+ * properties pointed here as well: add them in pointTheAppAtIt. An app that builds its own
+ * DataSource bean, has several datasources or uses R2DBC needs a hand-written class instead: reset() would
+ * otherwise empty a database nobody is using. An app that works in a schema other than public says so with
+ * inSchema(...), and the app's own settings must point its connections at that schema.
+ *
+ * <p>ADAPT (optional): list reference tables whose rows the scenarios rely on (seed or lookup data loaded by
+ * a migration) as constructor arguments, and reset() leaves them alone. A reference table that has a foreign
+ * key to a table that is emptied is emptied with it (CASCADE); keep only tables that others point at.
+ */
+public final class PostgresDependency implements Dependency {
+
+    /** Tables that hold schema history, not test data. Compared in lower case; a trailing * matches a prefix. */
+    private static final Set<String> KEEP = Set.of("flyway_schema_history", "databasechangeloglock");
+    private static final String KEEP_PREFIX = "databasechangelog";
+
+    private final EmbeddedPostgres postgres;
+    private final Path dataDirectory;
+    private final Set<String> keep = new HashSet<>(KEEP);
+    private final JdbcTemplate jdbc;
+    private String schema = "public";
+    private ConfigurableListableBeanFactory beans;
+
+    /** @param referenceTables tables to leave as they are on reset, because they hold seed or lookup rows */
+    public PostgresDependency(String... referenceTables) {
+        for (String table : referenceTables) {
+            keep.add(table.toLowerCase(Locale.ROOT));
+        }
+        try {
+            dataDirectory = Files.createTempDirectory("component-postgres-");
+            postgres = EmbeddedPostgres.builder()
+                    .setDataDirectory(dataDirectory)
+                    .setCleanDataDirectory(true)
+                    .setPort(0)   // a free port chosen by the operating system, so nothing clashes
+                    // A throw-away database: never worth waiting for the disk.
+                    .setServerConfig("fsync", "off")
+                    .setServerConfig("synchronous_commit", "off")
+                    .setServerConfig("full_page_writes", "off")
+                    .start();
+        } catch (IOException e) {
+            throw new UncheckedIOException("Could not start the embedded PostgreSQL", e);
+        }
+        LoggerFactory.getLogger(PostgresDependency.class).info("Component-test PostgreSQL listening on port {}, data in {}", postgres.getPort(), dataDirectory);
+        Runtime.getRuntime().addShutdownHook(new Thread(this::stop, "component-postgres-stop"));
+        jdbc = new JdbcTemplate(postgres.getPostgresDatabase());
+    }
+
+    /** The schema the app's tables are in, when it is not public. Call it right after the constructor. */
+    public PostgresDependency inSchema(String schema) {
+        this.schema = schema;
+        return this;
+    }
+
+    /** Plain JDBC access to the same database the app is using. */
+    public JdbcTemplate jdbc() {
+        return jdbc;
+    }
+
+    // ---- for the harness ----
+
+    @Override
+    public void pointTheAppAtIt(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", () -> postgres.getJdbcUrl("postgres", "postgres"));
+        registry.add("spring.datasource.username", () -> "postgres");
+        registry.add("spring.datasource.password", () -> "postgres");
+        registry.add("spring.datasource.driver-class-name", () -> "org.postgresql.Driver");
+    }
+
+    /** Remembers the app's beans, so reset() can clear any Spring caches too. */
+    @Override
+    public void replaceTheAppsBeans(ConfigurableListableBeanFactory beans) {
+        this.beans = beans;
+    }
+
+    /**
+     * One TRUNCATE ... RESTART IDENTITY CASCADE over every table in the app's schema except the migration
+     * history and the reference tables, then clears the caches of any Spring CacheManager (ids are reused, so
+     * a cached lookup would return the previous scenario's object).
+     */
+    @Override
+    public void reset() {
+        List<String> tables = userTables();
+        if (!tables.isEmpty()) {
+            jdbc.execute("TRUNCATE TABLE " + String.join(", ", tables) + " RESTART IDENTITY CASCADE");
+        }
+        Dependency.clearSpringCaches(beans);
+    }
+
+    /** Every table of the app, and a few of its rows, for the failure report. */
+    @Override
+    public String describe() {
+        StringBuilder text = new StringBuilder("database (PostgreSQL) rows, up to 20 per table:");
+        try {
+            for (String table : userTables()) {
+                Long count = jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Long.class);
+                text.append("\n  ").append(table).append(": ").append(count).append(" rows");
+                for (String row : jdbc.queryForList("SELECT row_to_json(t)::text FROM " + table + " t LIMIT 20", String.class)) {
+                    text.append("\n    ").append(row);
+                }
+            }
+        } catch (RuntimeException e) {
+            text.append("\n  (could not read: ").append(e.getMessage()).append(")");
+        }
+        return text.toString();
+    }
+
+    private List<String> userTables() {
+        return jdbc.queryForList("SELECT tablename FROM pg_tables WHERE schemaname = ? ORDER BY tablename", String.class, schema)
+                .stream()
+                .filter(table -> !keep.contains(table.toLowerCase(Locale.ROOT)) && !table.toLowerCase(Locale.ROOT).startsWith(KEEP_PREFIX))
+                .map(table -> "\"" + schema + "\".\"" + table + "\"")
+                .collect(Collectors.toList());
+    }
+
+    private void stop() {
+        try {
+            postgres.close();
+        } catch (IOException | RuntimeException ignored) {
+            // the JVM is ending; the data directory is removed by the library or by the operating system's tmp cleaning
+        }
+    }
+}
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=assets/harness/component/dependencies/S3Dependency.java bytes=1261 sha256=d26bacb8308c365e943fdd05f488bbaa8089cf1728052a49405008884002ae72 final_newline=yes @@@
+// test-credit harness v2
+package com.example.app.component.dependencies;
+
+import java.util.List;
+import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
+import software.amazon.awssdk.services.s3.S3Client;
+
+/** S3, replaced by one that lives in memory. The app is given the same client that client() returns. */
+public final class S3Dependency implements Dependency {
+
+    private final InMemoryS3 s3 = new InMemoryS3();
+
+    /** A normal S3Client. Use it the normal way: client().putObject(...), client().getObjectAsBytes(...). */
+    public S3Client client() {
+        return s3;
+    }
+
+    // ---- helpers ----
+
+    /** The keys a bucket holds, in order. */
+    public List<String> keys(String bucket) {
+        return s3.keys(bucket);
+    }
+
+    /** Every operation fails, as if S3 were unavailable. */
+    public void isDown() {
+        s3.down(true);
+    }
+
+    // ---- for the harness ----
+
+    @Override
+    public void replaceTheAppsBeans(ConfigurableListableBeanFactory beans) {
+        Dependency.replaceBeansOfType(beans, S3Client.class, s3);
+    }
+
+    @Override
+    public String describe() {
+        return s3.describe();
+    }
+
+    @Override
+    public void reset() {
+        s3.clear();
+        s3.down(false);
+    }
+}
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=assets/harness/component/dependencies/SqlDatabaseDependency.java bytes=6460 sha256=4365a09603f0cb4f7b44a9051fbc3799a5f008ce3e9767b893b1f8c8bfc56e9e final_newline=yes @@@
+// test-credit harness v2
+package com.example.app.component.dependencies;
+
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.test.context.DynamicPropertyRegistry;
+
+/**
+ * A relational database, replaced by H2 imitating the real one. Steps normally read and write through the
+ * app's own repositories; jdbc() is for the rare table that has none.
+ *
+ * <p>Which database class to use: for an app whose production database is PostgreSQL, use
+ * PostgresDependency (a real PostgreSQL, so the app's migrations and queries run as in production). Use
+ * this H2 class only for an app whose database is not PostgreSQL (Oracle, MSSQLServer, MySQL), where no
+ * real engine runs without Docker. H2 in a compatibility mode is not the real database: PostgreSQL-only
+ * column types, indexes and functions, and its error behaviour, differ.
+ *
+ * <p>Hibernate builds the schema (create-drop), because migrations written for another database rarely run on
+ * H2: also put spring.flyway.enabled=false (or spring.liquibase.enabled=false) in the properties list of
+ * ComponentTestConfiguration, and list in the PR that the migrations are not tested. For an app whose
+ * production database is H2 itself, keep its migrations on and delete the ddl-auto line below. For a
+ * PostgreSQL app whose team asked for H2 anyway, do as they ask and list in the PR what it costs: migrations
+ * untested, and any PostgreSQL behaviour the scenarios cannot see.
+ *
+ * <p>It replaces the app's Spring Boot datasource settings (url, user, driver) and the JPA dialect. An app
+ * that builds its own DataSource bean, has several datasources, uses a non-default schema or R2DBC needs a
+ * hand-written class instead: reset() would otherwise empty a database nobody is using.
+ *
+ * <p>ADAPT (optional): list reference tables whose rows the scenarios rely on (seed or lookup data loaded
+ * by data.sql or a migration) as extra constructor arguments, and reset() leaves them alone.
+ * Works on H2 1.4.200 (Spring Boot 2.4 to 2.6) and on H2 2.x.
+ */
+public final class SqlDatabaseDependency implements Dependency {
+
+    /** Tables that hold schema history, not test data. */
+    private static final Set<String> KEEP =
+            Set.of("FLYWAY_SCHEMA_HISTORY", "DATABASECHANGELOG", "DATABASECHANGELOGLOCK");
+
+    private final String url;
+    private final Set<String> keep = new HashSet<>(KEEP);
+    private JdbcTemplate jdbc;
+    private ConfigurableListableBeanFactory beans;
+
+    /**
+     * @param mode the database to imitate: PostgreSQL, Oracle, MSSQLServer or MySQL
+     * @param referenceTables tables to leave as they are on reset, because they hold seed or lookup rows
+     */
+    public SqlDatabaseDependency(String mode, String... referenceTables) {
+        this.url = "jdbc:h2:mem:component;MODE=" + mode + ";DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE";
+        for (String table : referenceTables) {
+            keep.add(table.toUpperCase(Locale.ROOT));
+        }
+    }
+
+    /** Plain JDBC access to the same database the app is using. */
+    public JdbcTemplate jdbc() {
+        if (jdbc == null) {
+            jdbc = new JdbcTemplate(new DriverManagerDataSource(url, "sa", ""));
+        }
+        return jdbc;
+    }
+
+    // ---- for the harness ----
+
+    /** The number of rows in each table, for the failure report. */
+    @Override
+    public String describe() {
+        StringBuilder text = new StringBuilder("database (H2) rows per table:");
+        try {
+            for (String table : jdbc().queryForList("SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES "
+                    + "WHERE TABLE_SCHEMA = SCHEMA() AND TABLE_TYPE IN ('TABLE', 'BASE TABLE') ORDER BY TABLE_NAME", String.class)) {
+                text.append("\n  ").append(table).append(": ")
+                        .append(jdbc().queryForObject("SELECT COUNT(*) FROM \"" + table + "\"", Long.class));
+            }
+        } catch (RuntimeException e) {
+            text.append("\n  (could not read: ").append(e.getMessage()).append(")");
+        }
+        return text.toString();
+    }
+
+    @Override
+    public void pointTheAppAtIt(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", () -> url);
+        registry.add("spring.datasource.username", () -> "sa");
+        registry.add("spring.datasource.password", () -> "");
+        // An app that names the real driver or dialect (org.postgresql.Driver, PostgreSQLDialect) would fail to start on H2.
+        registry.add("spring.datasource.driver-class-name", () -> "org.h2.Driver");
+        registry.add("spring.jpa.database-platform", () -> "org.hibernate.dialect.H2Dialect");
+        registry.add("spring.jpa.properties.hibernate.dialect", () -> "org.hibernate.dialect.H2Dialect");
+        registry.add("spring.jpa.hibernate.ddl-auto", () -> "create-drop");
+    }
+
+    /** Remembers the app's beans, so reset() can clear any Spring caches too. */
+    @Override
+    public void replaceTheAppsBeans(ConfigurableListableBeanFactory beans) {
+        this.beans = beans;
+    }
+
+    /**
+     * Empties every table except the reference tables, including ones linked by foreign keys, restarts
+     * generated ids, and clears the caches of any Spring CacheManager (ids are reused, so a cached lookup
+     * would return the previous scenario's object).
+     */
+    @Override
+    public void reset() {
+        jdbc().execute("SET REFERENTIAL_INTEGRITY FALSE");
+        try {
+            // H2 2.x calls a user table 'BASE TABLE'; H2 1.4.200 calls it 'TABLE'.
+            List<String> tables = jdbc().queryForList(
+                    "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES "
+                            + "WHERE TABLE_SCHEMA = SCHEMA() AND TABLE_TYPE IN ('TABLE', 'BASE TABLE')",
+                    String.class);
+            for (String table : tables) {
+                if (!keep.contains(table.toUpperCase(Locale.ROOT))) {
+                    jdbc().execute("TRUNCATE TABLE \"" + table + "\" RESTART IDENTITY");
+                }
+            }
+        } finally {
+            jdbc().execute("SET REFERENTIAL_INTEGRITY TRUE");
+        }
+        clearCaches();
+    }
+
+    private void clearCaches() {
+        Dependency.clearSpringCaches(beans);
+    }
+}
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=assets/harness/contract/ProviderPactTest.java bytes=3307 sha256=e7c3ef6fee0f6db60c93256ce616872f08762029c3dc22e64e3171a198dc0a94 final_newline=yes @@@
+// test-credit harness v2
+package com.example.app.contract;
+
+import au.com.dius.pact.provider.junit5.HttpTestTarget;
+import au.com.dius.pact.provider.junit5.PactVerificationContext;
+import au.com.dius.pact.provider.junit5.PactVerificationInvocationContextProvider;
+import au.com.dius.pact.provider.junitsupport.Provider;
+import au.com.dius.pact.provider.junitsupport.State;
+import au.com.dius.pact.provider.junitsupport.loader.PactBroker;
+import au.com.dius.pact.provider.junitsupport.loader.PactBrokerConsumerVersionSelectors;
+import au.com.dius.pact.provider.junitsupport.loader.SelectorBuilder;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.TestTemplate;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.context.SpringBootTest;
+// Spring Boot 2.7 and 3.x: this import. Boot 2.0 to 2.6 use org.springframework.boot.web.server.LocalServerPort;
+// Boot 4 uses org.springframework.boot.web.server.test.LocalServerPort.
+import org.springframework.boot.test.web.server.LocalServerPort;
+
+/**
+ * Replays the pacts that consumers have published for this app against the running app.
+ *
+ * <p>It runs only where the pipeline passes -Dpactbroker.url=... (and -Dpactbroker.auth.token=...).
+ * Without it, as on a developer's machine or a build with no broker, the test is skipped and the build
+ * stays green. Also pass -Dpact.provider.branch=&lt;branch&gt; always, and in the pipeline
+ * -Dpact.verifier.publishResults=true -Dpact.provider.version=&lt;commit&gt; to publish the results.
+ *
+ * <p>Which pacts are verified: the consumers' main-branch pacts, those deployed or released, and those from a
+ * consumer branch with the same name as this app's branch. A pact that is still pending (this provider
+ * version has never verified it) can fail without failing the build, so a consumer's experiment cannot
+ * break this team's main pipeline.
+ *
+ * <p>ADAPT: the provider name (this app's name in PactFlow) and one @State method for every
+ * provider state named in the pacts.
+ */
+@Tag("contract")
+@EnabledIfSystemProperty(named = "pactbroker.url", matches = ".+")
+@Provider("example-app")
+@PactBroker(
+        enablePendingPacts = "true",
+        providerBranch = "${pact.provider.branch}",
+        includeWipPactsSince = "${pactbroker.includeWipPactsSince:2024-01-01}")
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+class ProviderPactTest {
+
+    @PactBrokerConsumerVersionSelectors
+    public static SelectorBuilder consumerVersionSelectors() {
+        return new SelectorBuilder().mainBranch().deployedOrReleased().matchingBranch();
+    }
+
+    @LocalServerPort
+    int port;
+
+    @BeforeEach
+    void pointPactAtTheRunningApp(PactVerificationContext context) {
+        context.setTarget(new HttpTestTarget("localhost", port));
+    }
+
+    @TestTemplate
+    @ExtendWith(PactVerificationInvocationContextProvider.class)
+    void verifyEachInteraction(PactVerificationContext context) {
+        context.verifyInteraction();
+    }
+
+    @State("an example state named in a consumer's pact")
+    void exampleState() {
+        // Put the app into the state the consumer's scenario assumes, for example by saving a row.
+    }
+}
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=assets/orientation.template.md bytes=4275 sha256=b4e699012758b942d6cf208d51e54794268dbba9457145d2ff8b2dd8ee4e70d1 final_newline=yes @@@
+# Orientation
+
+What the skill has learned about this environment, and where each fact came from. Facts about earning credit go in `credit-contract.md`; this file records the tools, sources, people and limits around them.
+
+Fill in only what the request in hand needs, and leave the rest blank until a later request needs it. A Check of one app needs sections 0, 1, 5 and 9. A Fix of one app also needs sections 2 and 3, any open questions in 8, and the contract fields for that stage and deploy path. A campaign needs all of it.
+
+- Started on:
+
+Confirmations. Nothing is changed in any repo until the first row exists.
+
+| Date | Confirmed by | What it covered |
+|---|---|---|
+| | | |
+
+## 0. The team's names
+
+The skill uses plain names; this is what this team calls each one. Use these names with the user, in pull requests and on the tracker page.
+
+| In this skill | What this team calls it | Where that came from |
+|---|---|---|
+| The dashboard (where test-stage credit shows) | | |
+| The testing standard | | |
+| The results service (where results are uploaded under a test type) | | |
+| Its upload step, exactly as a credited Jenkinsfile writes it | | |
+| The status tool | | |
+| Other words the user uses for this work | | |
+
+- Added to the `description` line of this skill's `SKILL.md` (date, who agreed), or not:
+
+## 1. Tools
+
+| For | Skill, connector or command to use | Checked with | Works? | If not, the fallback |
+|---|---|---|---|---|
+| dashboard status `(required)` | | | | |
+| Bitbucket: repos, branches, pull requests `(required)` | | | | |
+| Confluence: reading docs, writing the tracker page | | | | |
+| Searching internal docs | | | | |
+| Jenkins: job definitions and build logs | | | | |
+| Spinnaker: pipeline definitions | | | | |
+| PactFlow | | | | |
+| Tickets, if a pull request needs one | | | | |
+| Other | | | | |
+
+## 2. Building and running tests here
+
+- A representative app built with its normal command (app, command, result):
+- Internal package repository (name, reachable or not, how credentials are supplied):
+- Java and build tool versions the apps need, and what is installed here:
+- Test environments reachable from here (normally none; after-deploy tests then run only in the pipeline):
+
+## 3. What the agent may do
+
+- Push branches and open pull requests:
+- Edit pipeline definitions (the Jenkinsfile in a repo; Spinnaker):
+- Write to the tracker page:
+- Add to an app's own production code when a test needs it (`own_app_changes`): `propose` (nothing, only propose), `read-only` (a report operation), `trigger` (also a trigger operation for an app with no other way in; the default), or `all` (also an operation that creates data):
+- Anything it must never touch:
+
+## 4. Sources read
+
+| Source (title and link) | Read on | What was taken from it | Written to |
+|---|---|---|---|
+| | | | |
+
+## 5. Example repos read
+
+| Kind | Repo | What it showed |
+|---|---|---|
+| Shows credit, deployed by Spinnaker | | |
+| Shows credit, deployed by Jenkins | | |
+| Typical app without credit | | |
+| Infrastructure or non-code repo | | |
+| Existing automation tests (one row for each repo) | | |
+
+## 6. People
+
+| For | Who |
+|---|---|
+| The testing standard, and exemptions | |
+| The results service | |
+| The shared Jenkins library | |
+| The Spinnaker pipelines (who can read or export them, and add a test stage) | |
+| PactFlow | |
+| Reviewing the pull requests | |
+
+## 7. Where documents and real repos disagree
+
+-
+
+## 8. Open questions
+
+| Question | Best guess | Who can answer | What it blocks |
+|---|---|---|---|
+| | | | |
+
+## 9. Ready for
+
+| Work | Ready? (yes, no, or "tests yes, reporting no") | Waiting on |
+|---|---|---|
+| Check, on one app or many (read-only) | | |
+| Fix on apps deployed by Spinnaker: unit, component | | |
+| Fix on apps deployed by Spinnaker: contract | | |
+| Fix on apps deployed by Spinnaker: acceptance, e2e | | |
+| Fix on apps deployed by Jenkins: unit, component | | |
+| Fix on apps deployed by Jenkins: contract | | |
+| Fix on apps deployed by Jenkins: acceptance, e2e | | |
+| A campaign across many apps | | |
+| A campaign with the shared tracker | | |
+
+## 10. Suggestions for the skill itself
+
+Things learned here that should change the skill's own files. A person decides; the skill does not rewrite itself.
+
+-
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=assets/tracker-page.template.md bytes=5644 sha256=fa31770804efce8d9648782a875b46b0a37610cb4b300f8814943eadb8baecd5 final_newline=yes @@@
+# Test-credit campaign tracker
+
+Layout for the shared tracker page. Create the page with these four sections, in this order.
+
+This page is the team's campaign: what we decided to do, and where each piece stands. It is not a copy of
+the credit dashboard. (Link to the dashboard here.)
+
+Last updated: (date and time, UTC) by (who). Next run: (when).
+
+## Summary
+
+The agent rewrites this at the end of every run.
+
+| To do | PR open | Taken by someone else | Blocked | Waiting on a decision | Done | Apps finished |
+|---|---|---|---|---|---|---|
+| | | | | | | |
+
+Of the work in this campaign, (number) stages go beyond what the dashboard requires; (number) of those are done.
+
+Moving out of the shared automation repo: (number) apps moved out, (number) to go. Staying in the shared repo as cross-app flows: (number). Still needing a home: (number) browser tests, (number) unplaced.
+
+On the dashboard but not in this campaign: (stages the dashboard shows as not met that we have left out, if any).
+
+## Needs a person
+
+The agent adds rows. People tick them off. Oldest first.
+
+| What is needed | From whom | Since | App and stage | Done? |
+|---|---|---|---|---|
+
+## Controls
+
+People edit these to steer the campaign. The agent reads them at the start of every run and never changes them.
+
+| Setting | Value | Meaning |
+|---|---|---|
+| paused | no | `yes` stops the agent starting anything new |
+| max_open_prs | 5 | How many apps may be in progress at once |
+| pilot_apps | | Three apps that differ; only these are worked on until the pilot is done |
+| pilot_done | no | Set to `yes` once the pilot's pull requests are reviewed and the lessons applied |
+| order | wiring, unit, component, post-deploy, contract, migration | Which kind of work comes first. A kind of work left out of this list is never handed out. `migration` is moving an app's tests out of the shared automation repo, and is last so it never holds up credit |
+| skip_apps | | Apps to leave alone for now |
+| claim_expires_hours | 24 | How old a check-out can be before it is reported as stale |
+| claim_name | test-credit-agent | The name the campaign's agent writes at the start of its claims. A stale claim that starts with it is the agent's own, from a run that died, and is picked up again; anyone else's is never taken over |
+| work_unit | app | `app`: one agent walks through everything an app is missing, one pull request. `slice`: one kind of test at a time |
+| max_parallel_agents | 2 | How many agents work at the same time |
+| hold_stages | | Stages the campaign does not hand out yet because nobody knows how they are reported for credit, for example `contract, acceptance, e2e`. Take a stage off once that is known. |
+| own_app_changes | trigger | What the agent may add to an app's own production code when a test needs it: `propose` (nothing), `read-only` (a status or lookup operation), `trigger` (also a way in over HTTP for an app that has none), `all` (also an operation that creates data) |
+| pr_per | stage | `stage`: a small pull request per kind of test, each built on the one before. `app`: one pull request per app |
+| items_per_run | | How many items one run may finish before it stops, for example `2`. Blank means it carries on until the picker has nothing to start |
+| dashboard_done | | The dashboard's own statuses that mean credit is earned, exactly as the dashboard writes them, comma-separated. Used only to compare this page with the dashboard |
+| dashboard_exempt | | The dashboard's own statuses that mean a stage is descoped or exempt, the same way |
+
+## Matrix
+
+One row per app that has something to do. The app's name links to its notes page, a child of this page, which
+the agent keeps up to date.
+
+A blank cell means that stage is not part of this campaign: it is already met on the dashboard, or descoped,
+or we chose to leave it.
+
+| App | Type | Deployed by | unit | component | contract | acceptance | e2e | migration | Claimed by | Notes |
+|---|---|---|---|---|---|---|---|---|---|---|
+
+`Type` is `service` or `lambda`. `Deployed by` is `Spinnaker` or `Jenkins`, and decides how that app's acceptance and e2e tests are run. Infrastructure, documentation and other repos that are not apps are not listed here.
+
+`migration` tracks moving that app's existing tests out of the shared automation repo and into its own, with the same words as the other columns (`TODO` is read as `MISSING`). It is worked on after the columns that earn credit.
+
+| In a cell | Meaning |
+|---|---|
+| `MISSING` | To do: no tests of this kind exist |
+| `WIRING` | To do: tests exist, but nothing reports them to the dashboard |
+| `PR <link>` | A pull request from this campaign is open |
+| `MERGED` | The pull request is merged; waiting for the dashboard to show the credit |
+| `TAKEN <branch or PR>` | Someone outside the campaign is already on it |
+| `BLOCKED` | Cannot progress; the reason is in Notes |
+| `N/A?` | Appears not to apply; waiting on a decision |
+| `DONE` | Finished and confirmed |
+
+Who changes what:
+
+- People decide what is in the campaign. To add something, write `MISSING` in its cell, including for a stage
+  the dashboard does not require. To drop something, clear the cell.
+- The agent moves a cell from one state to the next as the work progresses. It never adds or removes work.
+- A cell that holds none of these words is not acted on: the app is held back until a person fixes the cell. Bold, links and colour around a word are fine; extra words after it are fine; a different word is not.
+- `Claimed by` is shared: the agent writes and clears its own claims, and a person taking an app by hand writes
+  their name and the time there.
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=references/audit.md bytes=14151 sha256=20e3b576ee437c066a179e0777e963797899b9ba692ffe303f1ceb47e85fce60 final_newline=yes @@@
+# Reading a repo, classifying its stages, and the campaign matrix
+
+## Contents
+
+- Two records, kept apart
+- The campaign matrix
+- Who decides what is in the campaign
+- Work already in flight
+- Classifying a stage
+- What to search for, per stage
+- Reading the pipeline
+
+## Two records, kept apart
+
+- `dashboard.md` is a snapshot of the credit dashboard: one row per repo, each stage holding the dashboard's official status, copied exactly. The agent rewrites it from the status tool. Nobody edits it by hand, and it is not the tracker. The real dashboard is the reference; this file only lets the campaign compare against it.
+- `matrix.md` is the campaign matrix: what the team decided to do, and where each piece stands. It is the team's own record, and it is what goes on the shared tracker page.
+
+The campaign matrix is not a copy of the dashboard. The dashboard is an input: the team reads it, decides what to do about it, and tracks that.
+
+## The campaign matrix
+
+```markdown
+# Test-credit campaign (updated 2026-01-15)
+
+| App | Type | Deployed by | unit | component | contract | acceptance | e2e | migration | Claimed by | Notes |
+|---|---|---|---|---|---|---|---|---|---|---|
+| orders-service | service | Spinnaker | | MISSING | MISSING | PR https://.../41 | | | | Maven; provider + consumer |
+| invoice-lambda | lambda | Jenkins | WIRING | DONE | | MISSING | MISSING | | | e2e is descoped on the dashboard; the team wants it anyway |
+```
+
+A blank cell means that stage is not part of the campaign: the dashboard already shows it as met, or it is descoped, or the team chose to leave it. A repo with nothing to do, such as an infrastructure repo the dashboard has descoped entirely, has no row.
+
+Otherwise a cell holds one of the campaign's words:
+
+| Word | Meaning |
+|---|---|
+| `MISSING` | To do. No tests of this kind exist. |
+| `WIRING` | To do. Tests exist, but nothing reports them to the dashboard. |
+| `MERGED` | The PR is merged and the campaign is waiting for the dashboard to show the credit, or for someone to read a build log. Not an open PR, and not finished. |
+| `PR <link>` | A PR from this campaign is open. Hand-offs it depends on go in Notes. |
+| `TAKEN <branch or PR>` | Someone outside the campaign already has a branch or PR covering this stage. The campaign leaves the whole app alone until a person says what to do with it. |
+| `BLOCKED` | Cannot progress, or merged but the result still waits on a hand-off. The reason is in Notes. |
+| `N/A?` | The stage appears not to apply; waiting on a human decision. |
+| `DONE` | Finished and confirmed, as described below. |
+
+Where the team is moving out of a shared automation repo, the matrix has one more column, `migration`, after `e2e`. It uses `TODO`, then `PR`, `BLOCKED` and `DONE`, and tracks moving that app's existing tests into its own repo; see `references/existing-automation.md`. The dashboard has no such column, and the dashboard comparison ignores it.
+
+Evidence for each app (what was found, and where) goes in its notes file, `apps/<app>.md`, not in the matrix. Put the build tool, the pipeline style and the app's contract role in the Notes column, and `smoke only` while an app's post-deploy suite is still just the harness smoke scenarios. A campaign that uses a shared tracker has the `Claimed by` column; see `references/campaign.md`.
+
+## Who decides what is in the campaign
+
+People do. The agent drafts the matrix in Plan, and after that it changes a cell's state as work moves, but it never adds a stage to the campaign or takes one out.
+
+- To add work, a person writes `MISSING` in a blank cell. That is how the team asks for something the dashboard does not require: a stage the dashboard has descoped but the team still wants, or a stage that is met on a smoke test alone. The agent works out whether tests already exist when it gets there.
+- To drop work, a person clears the cell, or lists the app under `skip_apps`.
+- Descoping on the dashboard is usually right. Do not question it, suggest reversing it, or list a descoped stage under "Needs a person". A library with nothing to deploy and an app with no neighbours are descoped for good reasons.
+
+When a campaign cell is `DONE`:
+
+- For a stage the dashboard counts: when the dashboard shows it with a status that means credit is earned (contract §1). A merged PR is not enough.
+- For a stage the dashboard does not count, because it is descoped there: when the tests are merged and have run in the pipeline. Say in Notes that the dashboard does not count it.
+
+What the dashboard comparison is for. When `dashboard.md` is present, `scripts/next_items.py` compares the two and prints four lists. None of them changes the campaign by itself:
+
+| List | Meaning | What to do |
+|---|---|---|
+| `confirm_done` | The dashboard now shows a campaign cell as met | Check, then mark it `DONE` |
+| `gaps_not_in_campaign` | The dashboard shows a stage as not met, and the campaign leaves it blank | Report it. A person decides whether to add it. A stage that lost credit is the important case. |
+| `beyond_credit` | The campaign includes a stage the dashboard has descoped | Nothing to fix. Report its count separately from credit work. |
+| `done_but_dashboard_disagrees` | The campaign says `DONE`, the dashboard says not met | Investigate: reporting lag, or a regression |
+
+## Work already in flight
+
+Before classifying anything as `MISSING` or `WIRING`, check whether somebody is already doing it. A stage can look missing on the default branch while a colleague's branch, or an earlier run of this skill, has it half done.
+
+1. Run `python3 scripts/find_inflight.py <repo>` (it accepts many repos). It fetches, then lists every unmerged branch that touches a test stage or the pipeline, on the remote or only in this clone, with the stages it covers, who last committed, how old it is, and whether it is this skill's own (`own`). On a clone with no remote it reports the local branches and says so. Pass `--no-fetch` to skip the fetch. It exits 1 if it could not read a repo; do not treat that as "nothing in flight".
+2. For each branch it lists, check Bitbucket for an open PR from that branch.
+3. Set the cell:
+   - An open PR, or a branch committed to within the last 30 days: `TAKEN`, with the PR or branch name. Put who and how old in Notes.
+   - A branch from this campaign (its name starts with `test-credit/`): this is the campaign's own unfinished work, not `TAKEN`. Set the cell to `PR` if it has one, or leave it and note the branch so Fix continues from it.
+   - An older branch with no PR: leave the cell as it would otherwise be, and note the branch. It may be abandoned, but Fix should look at it before writing the same tests again.
+4. Every `TAKEN` cell goes on the "Needs a person" list, addressed to the branch's last author: is this still active, will it be finished, or should the campaign take it over? Never build on, rebase, or close someone else's branch without that answer.
+
+The finder judges by file paths and branch names, so it can miss a branch that keeps its tests somewhere unusual. It reports branches only; whether one has a PR comes from Bitbucket.
+
+## Classifying a stage the dashboard shows as not met
+
+Ask three questions in order and stop at the first "no":
+
+1. Do tests of this kind exist? No: `MISSING`.
+2. Does a pipeline run them? No: `WIRING` (not run). Build the app to be sure; reading the build file is not enough. Tests that run but write their results somewhere the upload does not read, such as `target/failsafe-reports`, are `WIRING` too.
+3. Do the results reach this stage's credit source (contract §2): uploaded to the results service under the exact type string, or for a PactFlow-credited stage, published to PactFlow under the app's name? No: `WIRING` (not published, or wrong type or name).
+
+If all three are yes and there is still no credit, compare the results with the credit bar in contract §4 (failing tests, too few tests, stale run) and record `WIRING` with that reason.
+
+Teams often have the right tests under another name. `@SpringBootTest` classes called "integration tests" that start the whole app with dependencies faked are component tests; that cell is `WIRING`, not `MISSING`.
+
+## What to search for, per stage
+
+`scripts/scan_repo.py` looks for the signals below and reports them as JSON, so start from its output. This section explains what it matched, and what to check by hand when a result looks wrong.
+
+What the scan handles: tags and annotations inherited from a base class or a home-made annotation, multi-module builds, and tests in separate source sets. What it cannot see: tests generated at build time (Spring Cloud Contract provider tests show up as contract files, not classes), post-deploy tests in a different repo, and pipeline stages defined inside a shared library.
+
+Its `contract_role` counts the classes that use an HTTP client, not the services called: one class can call several. Its `other_tests` output lists slice tests and other Spring tests separately. They are not counted toward any stage; decide where they belong using the notes below.
+
+Check the build tool first: `pom.xml` means Maven, `build.gradle` or `build.gradle.kts` means Gradle. In a multi-module build, check every module.
+
+### Unit
+
+Test classes that use no Spring test support:
+
+```bash
+rg -l "@Test" src/test/java \
+  | xargs rg --files-without-match "@SpringBootTest|@WebMvcTest|@DataJpaTest|SpringExtension"
+```
+
+Record the count, and open a few. Tests that assert nothing about the app, such as arithmetic on literals or a lone context-loads test, are not tests. For a stage the dashboard does not credit, the stage is `MISSING`. For a stage it already credits on such tests, leave the cell as credited, write `hollow` in Notes with the tests named, and tell the user once; replacing them is work only when the user asks for it. A handful of real tests for a large service is `WIRING` or `MISSING` depending on the credit bar.
+
+### Component
+
+- Cucumber run in-process: a class with `@CucumberContextConfiguration` and `@SpringBootTest`, with feature files in the same module. The scan reports these under the component stage's `cucumber` entry, with a scenario count.
+- `@SpringBootTest`, especially with `webEnvironment`
+- `@AutoConfigureMockMvc`, `@AutoConfigureWireMock`, `TestRestTemplate`, `WebTestClient`
+- WireMock (`org.wiremock`, `com.github.tomakehurst.wiremock`) or Testcontainers (`org.testcontainers`) dependencies
+- `@Tag("component")`, classes named `*ComponentTest` or `*IT`, folders or source sets named `component`, `componentTest` or `integrationTest`
+- The failsafe plugin (Maven) or an extra `Test` task (Gradle)
+
+Slice tests (`@WebMvcTest`, `@DataJpaTest`) start only part of the app. Note them as a head start; whether they count is up to the standard's definition.
+
+### Contract
+
+- Pact (the team's framework): `au.com.dius.pact` dependencies, `@Pact`, `@PactTestFor`, `@Provider`, `@PactBroker`, a `pacts/` folder, PactFlow settings in the build or pipeline
+- Spring Cloud Contract (not the team's framework; report it if found): `spring-cloud-starter-contract-verifier`, `src/test/resources/contracts/`, `@AutoConfigureStubRunner`
+- In the pipeline: a step that publishes pacts or verification results to PactFlow. Tests that run but never publish are `WIRING`, with that noted.
+
+Also record the app's role, because it decides which contract tests it needs:
+
+- Provider: it has `@RestController` endpoints or publishes messages that other apps use.
+- Consumer: it calls other services (`RestTemplate`, `RestClient`, `WebClient`, `@FeignClient`) or listens to their messages.
+
+An app with neither role is an `N/A?` candidate.
+
+### Post-deploy (acceptance and e2e)
+
+- Cucumber (`io.cucumber`, `*.feature`), REST Assured (`io.rest-assured`), Karate, or a browser driver for UI apps
+- The scan counts post-deploy scenarios per folder (`acceptance`, `e2e`, `unsorted`). Acceptance and e2e are separate credits, so classify each on its own: an app with only acceptance scenarios is `MISSING` for e2e. It also lists `misfiled` scenarios (an acceptance scenario without exactly one action, or an e2e scenario with fewer than two; the harness's `smoke.feature` files are exempt and counted under `smoke_scenarios`, and e2e scenarios tagged `@single-action` are listed under `single_action_e2e`; check that each of those belongs to an app whose operations cannot form a journey) and `duplicated_in_both` (the same steps in both folders). Both lists must be empty: the same test may not count for both types, and each must have the shape of its type. An acceptance scenario has one `When` and no `And` or `But` after it. Only the harness's own smoke scenarios are exempt, and a Feature-level `@single-action` exempts nothing. Features in a module with `@CucumberContextConfiguration` and `@SpringBootTest` are counted as component whatever their folder is called, with a warning to look at. The scan only counts steps. It cannot tell whether a journey's actions act on the same thing, so read each journey as well.
+- Modules or folders named `acceptance*`, `e2e*`, `functional*`, `system-test*` or `bdd`
+- Tests that read a base URL from a property or environment variable and do not start the app in-process
+- A separate repo such as `<app>-acceptance-tests`; search the Bitbucket project, not just the app repo
+
+## Reading the pipeline
+
+- Jenkinsfile: list the stages, then search for the upload call from contract §3 and each type string from §2.
+
+  ```bash
+  rg -n "stage\(|@Library|junit " Jenkinsfile
+  ```
+
+- Shared library: if the Jenkinsfile is a few lines calling a library pipeline, the stages live in the library. Read it at the pinned version, and note which test stages the app has switched on.
+- Spinnaker: read the pipeline definition at the path in contract §5 and look for a Jenkins stage after each deploy stage. If pipelines exist only in the UI, ask the user for an export of the pipeline JSON; do not assume the stage is missing.
+- Post-deploy jobs sometimes live in a separate Jenkinsfile (`Jenkinsfile.acceptance`) or a job defined outside the repo. Check both before recording "not run".
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=references/campaign.md bytes=19699 sha256=a256cca46757038898d3d9b99ae44d44b6831616e854bdd5908005ca25bbf789 final_newline=yes @@@
+# Campaign: the same work across many apps
+
+## Contents
+
+- When to use this
+- The order
+- Audit: where every app stands
+- Plan: decide what the campaign will do
+- Setting up
+- Every run
+- The pilot, and locking the pattern
+- Work the dashboard does not ask for
+- The status report
+- A shared tracker
+- Working on an app the campaign covers
+- Running it unattended
+
+## When to use this
+
+Only when the user asks for a rollout across many apps. One app, or a handful of named apps, is Check and Fix in SKILL.md, with none of what is below.
+
+A campaign is that same Check and Fix run as one tracked, resumable piece of work. Its whole state is two files in the working folder: `matrix.md`, where every app and stage stands, and `campaign.md`, the campaign's settings and log. Any session can pick it up from those; nothing depends on what an earlier session remembers.
+
+A campaign needs the whole of orientation, for every deploy path in scope, not the part one app needed. Finish it first.
+
+## The order
+
+Orient in full, Audit, Plan, then the campaign itself: a pilot on three varied apps, locking the pattern, and then the rest. The pilot comes before the rest because the first few apps always expose wrong assumptions, and it is far cheaper to find them in 3 PRs than in 30.
+
+## Audit: where every app stands
+
+This is Check from SKILL.md, run across every repo in scope.
+
+1. Write the dashboard snapshot. Get each repo's per-stage status from the status tool and write it to `dashboard.md`, in the dashboard's own words, exactly as given. Only repos that `apps.md` puts in the campaign go further; an infrastructure or non-code repo, or one the dashboard has descoped entirely, needs nothing more.
+2. For every stage the dashboard shows as neither met nor descoped, clone or pull the repo and check for work already in flight: `python3 scripts/find_inflight.py <repo>` lists unmerged branches that touch a test stage, and Bitbucket shows which have an open PR.
+3. Run `python3 scripts/scan_repo.py <repo>` (the path is relative to this skill; it accepts many repos at once). It prints JSON with the tests found for each stage, the frameworks in the build, the app's contract role, and each Jenkinsfile's stages and upload lines. Pass `--upload-pattern` with the upload step's name from contract §3, and `--type-strings` with the values from contract §2 as one comma-separated list, so it reports which ones each pipeline mentions. Without `--upload-pattern` it guesses (any step whose name contains upload or publish) and says so in its output.
+4. Classify each of those stages using `references/audit.md`: tests exist but are not reported, no tests, or already in flight. The scan works from text patterns, so open the example files it lists before trusting a surprising result.
+5. For each repo of existing automation tests that contract §6 names, index it: `python3 scripts/index_automation.py <automation-repo> --apps <names>` lists the existing scenarios and tests that appear to be about each app. The team means the tests in each app's repo to replace the shared repo's, so this list is also the checklist for moving that app out. `references/existing-automation.md` has the whole procedure.
+6. Write what was found for each app, with one line of evidence per stage looked at and the existing scenarios found for it, into its notes file `apps/<app>.md`.
+
+The scan is deterministic and takes seconds, so re-run it whenever the audit is refreshed. Use subagents only for the stages that need a closer read.
+
+## Plan: decide what the campaign will do
+
+The dashboard is an input. What the team tracks is its own campaign: what it decided to do about the dashboard, and where each piece stands.
+
+1. Draft the campaign matrix in `matrix.md` from the audit. For each app with something to do, put `MISSING`, `WIRING` or `TAKEN` in each stage the dashboard shows as not met. Leave blank what is met or descoped. Put `TODO` in the `migration` column for each app that has tests in the shared automation repo. Leave out repos with nothing to do.
+2. Show the user the draft with its counts, and ask what they want changed. They add anything they want that the dashboard does not require, such as a descoped stage they still want covered, and take out anything they do not want done now.
+3. The agreed matrix is the campaign. From here on its scope belongs to people: the agent moves a cell from one state to the next as work progresses, and never adds a stage or takes one out. See "Who decides what is in the campaign" in `references/audit.md`.
+
+4. Stages nobody yet knows how to report, because no app shows that credit and no person has confirmed how it is earned, go in `hold_stages` in `campaign.md`. The picker then leaves them out of the work it hands out and lists them under `held_stages_not_ready`. Take a stage off the list once the contract says how it is reported. Tests for a held stage can still be written if the user asks; by default the campaign spends its time where credit can land.
+
+Finish with the counts and the order the campaign will work in.
+
+If the user asked only for a plan, stop here. Write `matrix.md` and `campaign.md` marked as drafts, propose the pilot apps and the settings, and change nothing in any repo. The campaign starts when the user agrees the matrix and the pilots.
+
+## Setting up
+
+1. Copy `assets/campaign.template.md` to `campaign.md` in the working folder.
+2. With the user, choose three pilot apps, from those in scope, that differ from each other (type, build tool, how much they already have, how many neighbours). Include at least one app for each deploy path, so the Jenkins path gets piloted as well as the Spinnaker one; and set how many apps may have an open PR at once. That number is what the reviewers can keep up with, not what the agent can produce.
+
+## Every run
+
+Three things hold whether or not there is a shared tracker:
+
+- Claim before working. Write the claim into the app's `Claimed by` cell in `matrix.md`, and clear it when the PR is open. With a shared tracker the same step is done on the page, as described below.
+- Check `hold_stages` against the contract at the start of every run. A stage whose reporting nobody can yet describe belongs on it; a stage the contract now covers comes off. Outside a campaign, tests for such a stage are still written when asked for; a campaign holds them by default so its time goes where credit can land.
+- `campaign.md` and `matrix.md` are the campaign's settings and scope. Where they differ from something written earlier in `orientation.md`, such as a first proposal for the pilot, they win.
+
+1. Follow up before starting anything new. For each cell in `PR`: has it merged, and has its pipeline run? Run Verify. Credit showing means `DONE`. Merged with a failing stage or no credit means fix it now; a broken pipeline on the main branch costs more than a late start on the next app.
+2. Ask what is next: `python3 scripts/next_items.py <working folder>`. Read its `warnings` and `unrecognised` lists first: an app with a cell that is not a campaign word is withheld until a person fixes the cell. Apps under `resume` are the campaign's own unfinished work; continue them from their branch and notes, and they use no slot. It reads both files and prints the work items to start, in order. It applies the rules, so do not pick by hand: the order in `campaign.md`, pilot apps only until the pilot is done, never more than the allowed number of apps with an open PR, and no new work for an app that already has one.
+3. Run each item as Fix (in SKILL.md), in a fresh subagent with its own checkout (where the session cannot start subagents, work the items yourself, one at a time), given the contract, the app's matrix row, evidence and notes file, this skill, the item's stages, and the `own_app_changes` setting. Run at most `max_parallel_agents` of them at the same time (the script prints it as `run_at_once`), which is two unless the settings say otherwise; the team's experience is that more at once works poorly. Start the next as each one finishes.
+4. As each one finishes, update the matrix, add a line to the log in `campaign.md`, and add anything only a person can do to its "Waiting on people" table.
+5. Do not start new apps while the oldest open PR has waited more than a week for review; say so in the status report and name the reviewer. Stop when the script returns nothing to start, or when `items_per_run` items are finished, or when the user set a limit for this run. Do not open more PRs than the limit to look busy: unreviewed PRs are not progress.
+
+A work item is one app, except that a `wiring` item is only the reporting: the app comes back as an item of its own for whatever else it is missing. A cell with a PR that has no address yet is written `PR` followed by where its description is.
+
+A work item is one app. One subagent walks through everything that app is missing, in order, in a single session, so what it learns about the app while writing one kind of test carries into the next. It opens a small PR for each kind of test, each built on the one before (see "Pull requests" under Fix in SKILL.md).
+
+Where an app's tests exist and only the upload is missing, `wiring` is a work item of its own, done before anything else, because it earns credit the same day and needs little review. The pilot gate still comes first: until the pilot is done, only pilot apps are worked on, wiring included. A wrong upload copied to every app is exactly what the pilot is there to catch, so make one of the pilot apps a wiring-only one if there is one.
+
+If a single session cannot finish an app, it commits what is done, records where it stopped in the app's notes file, and leaves its claim in place. The next run continues from the branch and the notes.
+
+Setting `work_unit` to `slice` makes each kind of test its own work item and PR, in this order: `wiring`, `unit`, `component`, `post-deploy` (acceptance and e2e together, since they share a module), `contract`, `migration`. Use it only if reviewers ask for smaller PRs; it costs each agent the context the previous one built up.
+
+## The pilot, and locking the pattern
+
+The pilot gate: until `campaign.md` says `pilot_done: yes`, only the pilot apps are worked on. The pilot is finished when every stage the pilot apps can do now, leaving out the stages on `hold_stages`, is merged and shows credit. The picker says so under `why_nothing_to_start` when that is why it hands out nothing. When their PRs have been reviewed, lock the pattern as described below, write the corrections under "Lessons to fold back", and ask the user to set `pilot_done: yes`. A person makes that change. The agent never does.
+
+### After the pilot: lock the pattern
+
+Nothing shared is built for this work; that rule is in SKILL.md, under Fix. Consistency comes from copying one pattern, not from sharing code:
+
+- After the pilot apps merge and show credit, record the pattern that worked in contract §6: the exact build snippet, the Jenkinsfile stages, and the names and locations of the test support classes. Name one pilot app as the copy source.
+- Every later Fix copies that pattern unchanged, adapting only what the app requires. A reviewer who has seen one PR has then seen the shape of all of them.
+- If the pilot shows a harness file needs the same change in every app, tell the user which file under `assets/harness/` to change and how, so the skill's copy is corrected once and later apps get the corrected version. Do not let each app drift its own way.
+- If the pattern has to change later (the results service or the standard changes), update contract §6 and re-run Fix across the apps. The scan's pipeline output shows which repos still carry the old one.
+
+## Work the dashboard does not ask for
+
+The campaign can include work the dashboard does not require, such as an e2e stage it has descoped that the team still wants. A person asks for it by writing `MISSING` in that cell of the campaign matrix; the agent never adds it. It is done like any other work, and reported as its own count so credit work and extra work are not mixed.
+
+## The status report
+
+End every run with the campaign status:
+
+- how many cells are in each state, and which apps are finished;
+- how many credited stages are thin (`smoke only`, refusals only, or `hollow`), and which;
+- work beyond credit, as its own count: how much the campaign includes, and how much is done;
+- anything the dashboard shows as not met that the campaign leaves out, for a person to decide on;
+- how many apps are marked `needs infra reach`, and for which kinds of resource;
+- the migration out of the shared automation repo: apps moved out, apps still to go, how many tests are staying there as cross-app flows, and how many still need a home (browser tests, unplaced tests);
+- open PRs, oldest first;
+- what is waiting on people, grouped by who, oldest first;
+- decisions needed, each with a recommendation;
+- what the next run will start.
+
+## A shared tracker
+
+The matrix can live on a shared page, such as a Confluence page, so everyone sees the same thing, people can steer the campaign without touching files, and nobody works on an app someone else has taken. `campaign.md` records where under `tracker`. Lay the page out from `assets/tracker-page.template.md`: a summary, what needs a person, a controls table, and the matrix with a `Claimed by` column. Each app also gets a child page under the tracker holding its notes file, linked from its row, so the detail about an app is one click from its status. Logs and the contract stay in the working folder.
+
+Three things make this work, and the steps below depend on them:
+
+- One automated writer. Only the session running the campaign reads and writes the page. The subagents doing Fix never touch it; they report back and the campaign session records the result. A shared page has no real locks, and one writer avoids nearly every collision.
+- People steer from the page. The Controls table holds the campaign's settings. People change them there (pause, the limit, the pilot gate, apps to skip) and the agent only reads them.
+- The dashboard stays the judge of credit, and the page stays the team's plan. The page is not a copy of the dashboard. Every run compares the two, so a cell is only called done when the dashboard agrees, and anything the dashboard shows that the plan does not cover gets raised.
+
+When a tracker is set, the page is the master copy and the working folder holds copies of it:
+
+1. Pull. Read the page. Rewrite `matrix.md` from its Matrix table, cell for cell, including `Claimed by`: save the page's text to a file and run `python3 scripts/matrix_from_page.py <saved page> <working folder>`, which also prints the page's Controls to compare with `campaign.md`. It keeps the old file as `matrix.md.bak`, refuses to write if any stage cell is not a campaign word, and fails if the page has two matrix tables. Where the page and `campaign.md` differ on a setting, the page wins, with one exception: anyone can edit a page, so the page may lower `own_app_changes` but never raise it above what the user confirmed in `orientation.md`. A raise waits until the user confirms it in the conversation. Copy the Controls values into the settings lines of `campaign.md`. For each app about to be worked on, copy its child page into `apps/<app>.md`. People may have changed either since the last run.
+2. Compare with the dashboard. Rewrite `dashboard.md` from the status tool, then read the comparison lists `scripts/next_items.py` prints. Mark a cell `DONE` once the dashboard confirms it. Report stages the dashboard shows as not met that the campaign leaves out, above all one that has lost credit. Do not add or remove campaign cells; people decide the scope.
+3. Pick. Run `scripts/next_items.py`. It treats a claimed app as taken, counting toward the limit, and picks nothing when `paused` is `yes`.
+4. Check out. Before starting an item, write your claim into that app's `Claimed by` cell: the campaign's `claim_name` (default `test-credit-agent`) and the date and time in UTC, for example `test-credit-agent 2026-01-15T14:05Z`. Read the page again, and also check that no branch for the item already exists, since a page edit is not a lock. If the cell holds your claim, the item is yours. If it holds someone else's, they got there first: drop the item and pick again.
+5. Work, then check in. When the PR is open, set the app's cells to `PR` with the link and clear the claim. If the work is abandoned, clear the claim and say why in Notes.
+6. Publish notes. Copy each app's notes file that changed in this run to its child page, replacing what was there, and rewrite `matrix.md` from the page once the last write is in, so the file and the page end the run the same. Subagents hand their notes back with their result; only the campaign session writes pages.
+7. Close the run. Add anything only a person can do to "Needs a person", remove rows people have ticked as done after confirming they are, rewrite the Summary and the "Last updated" line, and save with a version comment that says what this run did.
+
+Rules for writing to the page:
+
+- Read it immediately before every write, and change only what is yours: the stage cells, your own claims, the Summary, and new rows in "Needs a person". Never change the Controls, a person's claim, or their notes.
+- Keep the status words exactly as the template gives them. No colours, emoji or status macros in the stage cells: the script reads them as text.
+- If a save is refused because the page changed since it was read, read it again, apply only your own changes to the new version, and save again.
+- Stale claims: the script lists claims older than `claim_expires_hours`, and claims with no date. The campaign's own stale claims are listed under `resume`: continue from the branch and the notes, as for a session that died. For anyone else's, ask the user; never take over a person's claim.
+- If the page cannot be reached, say so and stop before starting new work. Carrying on from the local copy risks doing something already claimed.
+
+Use whatever access to the tracker this session has, such as a Confluence connector. Record in `campaign.md` how it was reached, so the next session does the same.
+
+## Working on an app the campaign covers
+
+Someone may ask for a one-off Check or Fix on an app while a campaign is running. A Check changes nothing and needs no care. Before a Fix:
+
+1. If `campaign.md` names a tracker, pull the page first, as in the steps above.
+2. Look at the app's row. If it has a claim, or a cell in `PR` or `TAKEN`, stop and tell the user who has it. Do not work around it.
+3. Otherwise check the app out as the campaign does: write a claim into its `Claimed by` cell before starting, on the tracker page or in `matrix.md` when there is no page. Do the work, and check it in: cells to `PR` with their links, the claim cleared, the notes published.
+4. A one-off the user asked for by name goes ahead even if the pilot is not finished and the app is not a pilot app; the user's request is the decision. Say so in the log. Its PR still counts toward `max_open_prs`.
+5. If the app has no row in the matrix, leave the matrix alone and tell the user the work is outside the campaign. People decide what the campaign covers.
+
+## Running it unattended
+
+ once the pilot gate is passed, the campaign can be run on a schedule, for example once each working day, with the instruction "continue the test-credit campaign". Each run is bounded by the open-PR limit, so nothing piles up while nobody is reviewing. If two runs in a row start nothing, say so plainly: the campaign is waiting on people, and running it again will not help.
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=references/existing-automation.md bytes=11960 sha256=c51fc53f8b5b7e3f845e17e1ce71de65cc854c859ceb6ef9c3b71d59bd06ab88 final_newline=yes @@@
+# Moving out of the shared automation repo
+
+## Contents
+
+- The aim
+- Indexing the shared repo
+- Credit first, then the rest
+- A decision for every existing test
+- Choosing the first few
+- Bringing a scenario across
+- What the old tests tell you about test data
+- The ledger
+- Taking tests out of the shared repo
+- What stays in the shared repo
+- What still needs a home
+
+Three things that come up when bringing scenarios across:
+
+- Index with every app name the team knows at once, including apps outside this piece of work, not one app at a time (`--apps a,b,c`). The indexer can only notice a second app if it was given that app's name. Only then can a scenario that crosses apps be told from one that belongs to a single app.
+- Keep a scenario's wording, except where it carries an environment's identifiers, such as a named test customer. Word those by what they are ("the standard test customer") and read the identifier from the environment, as the data procedure says.
+- A decision of "moved down to component" has nowhere to go when the request covers only acceptance and e2e. Record it in the ledger as "to move down: component (not done)", and put it in the app's notes as a scenario its component stage must include.
+
+## The aim
+
+The team wants to stop keeping every app's automation in one shared repo. It has grown heavy and hard to work in, with many teams changing it at once. The tests this campaign puts in each app's own repo are meant to replace the shared repo's tests for that app, not sit alongside them.
+
+That makes this a migration. For each app, every existing test in the shared repo gets a decision, so that when the app is finished its tests can be removed from the shared repo without losing anything worth keeping.
+
+The shared repo is not being deleted. Its future is to hold only the tests that cross several apps, the true end-to-end flows that belong to no single app. As each app's own tests move out, what is left in it is exactly that. The team has decided the direction and parked the rest: who owns that suite, when it runs, and how it is reorganised are not part of this campaign. Contract §6 records where the shared repo is, how its tests are run, and who may change it.
+
+It is also a chance to tidy. Moving out is not copying everything across as it is: a test moves to the level where it belongs, repeats are merged, and what is out of date is dropped.
+
+## Indexing the shared repo
+
+Run once per audit, from a clone of the shared repo:
+
+```
+python3 scripts/index_automation.py <automation-repo> --apps <the in-campaign app names from apps.md, comma-separated>
+```
+
+It lists, for each app, the Cucumber scenarios and JUnit or TestNG test classes that appear to be about it, and for each scenario: its tags, its steps, how many actions it has, whether a tag marks it as switched off, whether it is a browser test, which other apps it mentions, any priority tags, and whether it repeats an earlier scenario's steps. It also lists the step-definition files with the request paths and settings each one uses.
+
+- A match on the file's path or a tag is strong. A match only on the wording is weak, because a short app name is often an ordinary word ("orders"). Read weak matches before using them.
+- Read the `unmatched` list too. A scenario about an app that never names it ends up there, and it still has to find a home before the shared repo can go.
+- The list for an app is the checklist for its migration. Put `existing tests: N` in the app's Notes on the campaign matrix, and `TODO` in its `migration` column.
+
+## Credit first, then the rest
+
+Two pieces of work per app, in this order:
+
+1. The tests that earn credit. Bring across the best few existing scenarios as the app's acceptance, e2e and component tests, as described under "Choosing the first few", and write new ones only where nothing existing covers a clear flow. This is the ordinary Fix work, and it comes first.
+2. The migration. Work through everything else the index lists for the app until each has a decision, then ask for the app's tests to come out of the shared repo. This is the `migration` column on the campaign matrix. It is picked last by default, so it never holds up credit.
+
+## A decision for every existing test
+
+| The existing test | Decision |
+|---|---|
+| Calls only this app, through its API, and checks a clear flow | Move to acceptance (one action) or e2e (a journey) |
+| Checks a detail: a validation rule, a field, an edge case | Move down, to a component scenario or a unit test, where it runs faster and can be thorough. Do not carry dozens of fine-grained checks into the post-deploy suite. |
+| Tests a failure the real environment cannot produce on demand | Move to a component scenario, where a fake can produce it |
+| Has the same steps as another with different values | Merge. Keep one scenario, with a short examples table where the values really are different cases. |
+| Is for an operation that no longer exists or has changed shape | Retire. Check the paths its step code calls against the app's current endpoints before deciding. |
+| Is switched off (`@wip`, `@ignore`, `@manual` and the like) | Ask the team once per app: finish it or retire it. Do not switch a test on to make up numbers, and do not drop one silently. |
+| Is failing or flaky in the shared repo | Find out why before moving it. A broken test in an app's pipeline blocks that app's deploys. |
+| Acts on, or checks, more than one app | Stays in the shared repo; see "What stays in the shared repo" |
+| Drives a browser | See "What still needs a home" |
+
+Nothing counts for both acceptance and e2e, and the scan's shape check still has to pass on what comes across.
+
+## Choosing the first few
+
+For the credit work, when several existing scenarios cover the same flow, take:
+
+1. One the team marked as mattering most. The index lists `priority_tags` such as `@smoke` or `@critical`.
+2. One that still matches the app's current endpoints.
+3. One whose data can be set up from where the tests now run.
+4. The plainest one, between two that are otherwise equal.
+
+How many: one for each operation's main success case, a refusal only where callers rely on it, and one journey for each kind of thing the app manages. The rest are dealt with in the migration.
+
+## Bringing a scenario across
+
+- Keep the scenario's wording. It is the part the team already reviewed and recognises. Change it only where a step cannot be made true any more, and say so in the PR.
+- Rewrite the step code on this skill's harness, inside the app's own repo. Do not copy the shared repo's framework, base classes or utilities across, and do not make the app's tests depend on the shared repo. The point of moving out is that each app stands alone.
+- Say in the PR which scenarios came from the shared repo, with their file paths there, and which are new.
+- Run them like any other scenario before the PR is opened, where the environment can be reached.
+
+## What the old tests tell you about test data
+
+The step code in the shared repo is the best available record of how test data really gets made. Before working through the data procedure in `stage-recipes.md` for an app, read the step files the index lists for its scenarios:
+
+- which services' APIs the setup steps call, and with what payloads;
+- which standing accounts, customers or products they rely on, and where those identifiers are kept;
+- which settings they read for addresses and credentials.
+
+Record what is reusable in the app's notes. A standing record the old tests use still has to be confirmed with its owners, but it is a far better starting point than asking for a new one.
+
+## The ledger
+
+Keep a table in the app's notes file with one line for every test the index listed for that app. It is what lets someone remove the app's tests from the shared repo with confidence.
+
+```markdown
+| Existing test | Was in | Decision | Now at | Why |
+|---|---|---|---|---|
+| A registered customer places an order | features/orders/place_order.feature | moved: acceptance | acceptance-tests/.../ordering.feature | |
+| ...places an order for gadgets | features/orders/place_order.feature | merged | same scenario, examples table | same steps, different values |
+| Order quantity must be a whole number | features/orders/validation.feature | moved down: component | features/component/ordering_rules.feature | a validation detail |
+| A customer changes the delivery address | features/orders/place_order.feature | waiting | | switched off; asked the team |
+| Legacy bulk import | features/orders/bulk.feature | retired | | the endpoint was removed |
+| A web order is charged and confirmed | features/flows/order_to_cash.feature | stays | shared repo | acts on orders, billing and notifications |
+```
+
+The `migration` cell for an app is `DONE` when every line has a decision other than "waiting", everything marked moved is merged and has run green in the app's own pipeline, and the shared repo's owner has removed the app's moved and retired tests, or agreed in writing to remove them. Until then the cell says what it waits on. Lines marked `stays` do not hold it up.
+
+## Taking tests out of the shared repo
+
+Two copies of a test drift apart, so the originals should go once their replacements have proved themselves, not before.
+
+- Wait until the app's own runs of the moved tests have been green for the number of runs contract §6 gives, or five if it gives none.
+- Then prepare the removal: the exact files and scenarios to delete from the shared repo, taken from the ledger. Whether to open that as a PR against the shared repo or only list it for its owners is set in contract §6. Never push to the shared repo directly, and never remove another app's tests, a test marked `stays`, or shared step code that other apps or the cross-app flows still use.
+- If the shared repo's runs count toward an app's credit on the dashboard today, say so before anything is removed: taking those scenarios out could take credit away until the app's own runs are being counted.
+- Shared step files, utilities and settings stay until the last app that uses them has moved out. The index's `step_files` list shows what each is used for.
+
+## What stays in the shared repo
+
+Tests that cross several apps stay where they are. That is the shared repo's purpose from now on, so they need no new home and no new owner chosen by this campaign.
+
+Telling a cross-app flow from an app's own test:
+
+- If the scenario's actions and checks, its When and Then steps, are all on one app, and other apps appear only in the setup, it is that app's test. Move it, with the setup done through the other service's API in a Given step.
+- If it acts on, or checks, more than one app, it is a cross-app flow. Mark it `stays` in the ledger of each app it touches, and leave it alone.
+
+Do not rewrite, reorganise or re-tag the tests that stay; that is the parked work. Do not move a per-app test back into the shared repo, and do not add new per-app tests there. If the team later sets a rule for what may live in it, contract §6 will say.
+
+A flow that stays does not earn any single app's e2e credit. Each app's e2e credit comes from the journeys in its own repo.
+
+## What still needs a home
+
+A few things fit neither an app's repo nor a suite of cross-app flows. Do not force them and do not drop them quietly. List each kind under "Needs a person" with a recommendation.
+
+- Browser tests. The post-deploy tests in this skill call APIs. A browser test that covers one front-end belongs with that front-end and needs its own harness, which this skill does not provide. One that walks a whole journey across apps can stay with the cross-app flows.
+- Tests for repos that are not in the campaign.
+- Anything on the index's `unmatched` list that nobody can place.
+
+Report in the campaign status how many tests are staying as cross-app flows, and how many of each kind above are still unplaced, so it is always clear how far the shared repo has slimmed down.
+@@@ SKILL-BUNDLE END @@@
+@@@ SKILL-BUNDLE FILE path=references/orientation.md bytes=12944 sha256=303aa1a28eea0dd588721e27addbefdd9277f0a10ecba207fc2edbcd4f6091c1 final_newline=yes @@@
+# Orientation: learning the environment first
+
+## Contents
+
+- The gate
+- How much of this a request needs
+- 1. Interview
+- 2. Check the tools and the build
+- 3. Research
+- 4. Example repos
+- 5. Report and confirm
+- Guard rails
+- Coming back later
+
+## The gate
+
+Orientation runs once, before any other mode. Until a person has confirmed its report, the skill reads and asks. It changes no repo, pipeline or tracker page.
+
+Record everything in `orientation.md`, started from `assets/orientation.template.md`. Facts about earning credit go in `credit-contract.md`, each with its source.
+
+## How much of this a request needs
+
+Orientation scales to what was asked. Do the part the request needs, record it, and add the rest when a later request needs it.
+
+| The request | What orientation must cover |
+|---|---|
+| Check one app, or a few named apps | The dashboard status tool, access to the repo, and whether there are repos of existing automation tests. Classify those repos only. If an app that shows credit is known, read its pipeline for the type values; it takes a minute and lets the Check say whether results are being reported. If no credited example has been read yet, the Check can still say which tests exist and which are missing; it says plainly that it cannot yet tell whether results are being reported. |
+| Fix one app or one stage | The same, plus: a credited example for that app's deploy path, the contract fields for that path and those stages, whether the app builds here, and whether the agent may push and open PRs. Skip the tracker, the full list of repos, and people beyond who reviews the PR. |
+| "It was merged and there is still no credit. Why?" | The same as a Check, plus an app that shows that credit to compare with. The answer is read-only and does not wait for a yes; a fix that follows it does. |
+| "Set this up for our environment" | All of it, for every deploy path the named repos use, and then stop: no Check or Fix was asked for. |
+| A campaign | All of it, for every deploy path in scope. |
+
+Ask only the interview questions the request needs, and keep both the report and the record as short as the request. For a Check of one app the report is a few lines, and `orientation.md` needs only its Tools, Example repos and Ready for sections. Every request also fills §0, the team's names. A Fix also needs the build check (section 2 below), the limits the user set, any open questions, and the contract fields for that stage and deploy path: for a build-stage Fix, the status tool (§1), that stage's type string and credit source (§2), the upload call for that path (§3), and the team's conventions (§7); a post-deploy Fix adds §5 for that path. Leave the rest blank until a request needs it: copy each template, keep its headings, and fill only the lines this request needs, one line each. Ten minutes of paperwork is too much for a one-stage Fix.
+
+## 1. Interview
+
+@@@ SKILL-BUNDLE PART 3 of 5 END @@@
