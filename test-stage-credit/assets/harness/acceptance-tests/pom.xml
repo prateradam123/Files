@@ -1,0 +1,107 @@
+<!-- test-credit harness v2 -->
+<!--
+  Post-deploy tests for one app. This module is NOT listed in the app's <modules>, so the normal
+  build never runs it. The post-deploy Jenkins job runs:
+
+      TEST_ENV=qa API_TOKEN=... mvn -B -f acceptance-tests/pom.xml clean test -Dtest=RunAcceptanceTest
+      TEST_ENV=qa API_TOKEN=... mvn -B -f acceptance-tests/pom.xml clean test -Dtest=RunE2eTest
+
+  one per pipeline stage, both against the same environment. Each writes its own report.
+
+  TEST_ENV names the file src/test/resources/environments/NAME.properties (addresses, standing test data, and
+  the line env.allows-test-data=true without which the run refuses to start). The pipeline passes API_TOKEN, and
+  NAME_TOKEN for each other service a Given step calls, from its credential store as masked environment values;
+  do not type a token into the command line, the Jenkinsfile or an environment file.
+
+  ADAPT: groupId, artifactId and the Java version. The Spring Boot version here only supplies versions for
+  the test libraries; it does not have to match the app, and an older one can break them. Leave it as it is.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>   <!-- ADAPT -->
+  <artifactId>example-app-acceptance-tests</artifactId>   <!-- ADAPT -->
+  <version>1.0.0</version>
+
+  <properties>
+    <maven.compiler.release>21</maven.compiler.release>   <!-- ADAPT -->
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <spring-boot.version>3.4.1</spring-boot.version>
+    <cucumber.version>7.20.1</cucumber.version>
+  </properties>
+
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-dependencies</artifactId>
+        <version>${spring-boot.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>io.cucumber</groupId>
+        <artifactId>cucumber-bom</artifactId>
+        <version>${cucumber.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+
+  <dependencies>
+    <dependency>
+      <groupId>io.cucumber</groupId>
+      <artifactId>cucumber-java</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <!-- Gives each scenario its own AppClient, ScenarioContext and Cleanup, and hands them to the step classes. -->
+    <dependency>
+      <groupId>io.cucumber</groupId>
+      <artifactId>cucumber-picocontainer</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>io.cucumber</groupId>
+      <artifactId>cucumber-junit-platform-engine</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.platform</groupId>
+      <artifactId>junit-platform-suite</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>io.rest-assured</groupId>
+      <artifactId>rest-assured</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <!-- For waiting on a flow to finish: poll with a timeout instead of sleeping. -->
+    <dependency>
+      <groupId>org.assertj</groupId>
+      <artifactId>assertj-core</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.awaitility</groupId>
+      <artifactId>awaitility</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <!-- REST Assured needs this to turn request bodies into JSON; RunGate reads token expiry with it. -->
+    <dependency>
+      <groupId>com.fasterxml.jackson.core</groupId>
+      <artifactId>jackson-databind</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.5.2</version>
+      </plugin>
+    </plugins>
+  </build>
+</project>

@@ -1,0 +1,80 @@
+// A complete, working example of a Gradle build split by test type: gradle test runs unit tests only,
+// componentTest and contractTest run their own type, and each writes its own results folder. It ran here as it is.
+// Use it to see where each piece goes; do not copy it over an app's build file.
+// For a build.gradle.kts, use build.gradle.kts.example next to this file: same build, in the Kotlin DSL.
+
+plugins {
+    id 'java'
+    id 'org.springframework.boot' version '3.4.1'
+    id 'io.spring.dependency-management' version '1.1.7'
+}
+group = 'com.example'
+version = '0.0.1'
+java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
+repositories { mavenCentral() }
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-web'
+    implementation 'org.springframework.boot:spring-boot-starter-data-jpa'
+    implementation platform('software.amazon.awssdk:bom:2.59.7')
+    implementation 'software.amazon.awssdk:s3'
+    runtimeOnly 'org.postgresql:postgresql'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    // Component tests: a real PostgreSQL in the test JVM (no Docker), REST Assured to call the app, Awaitility to wait for
+    // what the app does on its own. Spring Boot manages the versions of the last two. h2 is not needed by the harness for
+    // a PostgreSQL app; add it only for the app's own slice tests, or for SqlDatabaseDependency when the production
+    // database is not PostgreSQL.
+    // The binaries BOM decides the PostgreSQL major version: 16.x here. Pick the line that matches production
+    // (15.14.0 for a PostgreSQL 15 database, and so on). This one number decides it; the library does not.
+    testImplementation platform('io.zonky.test.postgres:embedded-postgres-binaries-bom:16.9.0')
+    testImplementation 'io.zonky.test:embedded-postgres:2.1.0'
+    // For a team or CI on ARM (Apple silicon, Graviton), also add, with no version (the BOM gives it):
+    // testRuntimeOnly 'io.zonky.test.postgres:embedded-postgres-binaries-darwin-arm64v8'
+    // testRuntimeOnly 'io.zonky.test.postgres:embedded-postgres-binaries-linux-arm64v8'
+    // The library brings only the x86-64 binaries.
+    testImplementation 'io.rest-assured:rest-assured'
+    testImplementation 'org.awaitility:awaitility'
+    testImplementation 'org.wiremock:wiremock-standalone:3.13.2'
+    testImplementation platform('io.cucumber:cucumber-bom:7.20.1')
+    testImplementation 'io.cucumber:cucumber-java'
+    testImplementation 'io.cucumber:cucumber-spring'
+    testImplementation 'io.cucumber:cucumber-junit-platform-engine'
+    testImplementation 'org.junit.platform:junit-platform-suite'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    // Only for an app that uses it: the messaging stand-ins in component-optional. Boot manages the first and the third.
+    // testImplementation 'org.springframework.kafka:spring-kafka-test'
+    // testImplementation 'org.elasticmq:elasticmq-rest-sqs_2.13:1.6.11'
+    // testImplementation 'org.apache.activemq:artemis-jakarta-server'
+    // testImplementation 'de.bwaldvogel:mongo-java-server:1.47.0'          // MongoDependency
+    // testImplementation 'com.github.codemonstur:embedded-redis:1.4.3'     // RedisDependency
+}
+test {
+    useJUnitPlatform { excludeTags 'component', 'contract' }
+    exclude '**/Run*IT.class'
+}
+['component', 'contract'].each { type ->
+    tasks.register("${type}Test", Test) {
+        description = "Runs ${type} tests."
+        group = 'verification'
+        testClassesDirs = sourceSets.test.output.classesDirs
+        classpath = sourceSets.test.runtimeClasspath
+        useJUnitPlatform { includeTags type }
+        shouldRunAfter test
+        // Gradle does not hand -D options to the test JVM. Pass on Cucumber's, so a developer can run one
+        // scenario: gradle componentTest '-Dcucumber.filter.name=.*gold member.*'
+        systemProperties System.properties.findAll { name, value -> name.toString().startsWith('cucumber.') }
+                .collectEntries { name, value -> [(name.toString()): value] }
+    }
+}
+contractTest {
+    exclude '**/Run*IT.class'
+    // Gradle 9 fails a Test task that finds no tests, and a consumer-only app, or one with no provider test yet,
+    // has none of this type. Only contractTest needs the switch; add it to componentTest only for an app with
+    // no component tests. Gradle 8 has no such property, hence the check. (The 9 branch has not been run here.)
+    if (it.hasProperty('failOnNoDiscoveredTests')) { failOnNoDiscoveredTests = false }
+    // Gradle does not hand -D options to the test JVM. The provider Pact test runs only when the pipeline
+    // sets pactbroker.url, and needs the other pact*/pactbroker* settings (token, branch, version,
+    // publishResults), so pass them all on.
+    systemProperties System.properties.findAll { name, value -> name.toString().startsWith('pact') }
+            .collectEntries { name, value -> [(name.toString()): value] }
+}
+check.dependsOn componentTest, contractTest

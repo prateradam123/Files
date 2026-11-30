@@ -1,0 +1,156 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  A complete, working example of an app's pom after the build has been split by test type.
+  It ran here as it is: unit tests under Surefire, component and contract tests each under their own
+  Failsafe execution, one results folder per type, and a skip switch per type.
+
+  Do not copy this file over an app's pom. Use it to see where each piece goes: the four skip
+  properties, the cucumber-bom and embedded-postgres-binaries-bom imports, the test dependencies, and the two plugin blocks. The app's
+  own dependencies (here web, JPA, S3, PostgreSQL) are only there so the example builds.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>3.4.1</version><relativePath/></parent>
+  <groupId>com.example</groupId><artifactId>example-app</artifactId><version>0.0.1</version>
+  <properties>
+<skipTests>false</skipTests>
+<skipUnitTests>${skipTests}</skipUnitTests>
+<skipComponentTests>${skipTests}</skipComponentTests>
+<skipContractTests>${skipTests}</skipContractTests>
+<java.version>21</java.version><cucumber.version>7.20.1</cucumber.version>
+<!-- The PostgreSQL major version the component tests run on: 16.x here. Pick the line that matches production
+     (15.14.0 for a PostgreSQL 15 database, and so on). This one number decides it; the library does not. -->
+<embedded-postgres-binaries.version>16.9.0</embedded-postgres-binaries.version></properties>
+  <dependencyManagement>
+    <dependencies>
+      <dependency><groupId>io.cucumber</groupId><artifactId>cucumber-bom</artifactId><version>${cucumber.version}</version><type>pom</type><scope>import</scope></dependency>
+      <dependency><groupId>io.zonky.test.postgres</groupId><artifactId>embedded-postgres-binaries-bom</artifactId><version>${embedded-postgres-binaries.version}</version><type>pom</type><scope>import</scope></dependency>
+      <dependency><groupId>software.amazon.awssdk</groupId><artifactId>bom</artifactId><version>2.59.7</version><type>pom</type><scope>import</scope></dependency>
+    </dependencies>
+  </dependencyManagement>
+  <dependencies>
+    <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency>
+    <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-data-jpa</artifactId></dependency>
+    <dependency><groupId>software.amazon.awssdk</groupId><artifactId>s3</artifactId></dependency>
+    <dependency><groupId>org.postgresql</groupId><artifactId>postgresql</artifactId><scope>runtime</scope></dependency>
+    <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-test</artifactId><scope>test</scope></dependency>
+    <!-- Component tests: a real PostgreSQL in the test JVM (no Docker), REST Assured to call the app, Awaitility to wait for
+         what the app does on its own. Spring Boot manages the versions of the last two. h2 is not needed by the
+         harness for a PostgreSQL app; add it only for the app's own slice tests, or for SqlDatabaseDependency
+         when the production database is not PostgreSQL. -->
+    <dependency><groupId>io.zonky.test</groupId><artifactId>embedded-postgres</artifactId><version>2.1.0</version><scope>test</scope></dependency>
+    <!-- For a team or CI on ARM (Apple silicon, Graviton), also add, at test scope and with no version (the BOM above gives it):
+         io.zonky.test.postgres:embedded-postgres-binaries-darwin-arm64v8 and io.zonky.test.postgres:embedded-postgres-binaries-linux-arm64v8.
+         The library brings only the x86-64 binaries. -->
+    <dependency><groupId>io.rest-assured</groupId><artifactId>rest-assured</artifactId><scope>test</scope></dependency>
+    <dependency><groupId>org.awaitility</groupId><artifactId>awaitility</artifactId><scope>test</scope></dependency>
+    <dependency><groupId>org.wiremock</groupId><artifactId>wiremock-standalone</artifactId><version>3.13.2</version><scope>test</scope></dependency>
+    <dependency><groupId>io.cucumber</groupId><artifactId>cucumber-java</artifactId><scope>test</scope></dependency>
+    <dependency><groupId>io.cucumber</groupId><artifactId>cucumber-spring</artifactId><scope>test</scope></dependency>
+    <dependency><groupId>io.cucumber</groupId><artifactId>cucumber-junit-platform-engine</artifactId><scope>test</scope></dependency>
+    <dependency><groupId>org.junit.platform</groupId><artifactId>junit-platform-suite</artifactId><scope>test</scope></dependency>
+    <!-- Only for an app that uses it: the stand-ins in component-optional. Boot manages spring-kafka-test and Artemis.
+         Spring Boot 2.7 (javax): artemis-server in place of artemis-jakarta-server.
+    <dependency><groupId>de.bwaldvogel</groupId><artifactId>mongo-java-server</artifactId><version>1.47.0</version><scope>test</scope></dependency>
+    <dependency><groupId>com.github.codemonstur</groupId><artifactId>embedded-redis</artifactId><version>1.4.3</version><scope>test</scope></dependency>
+    <dependency><groupId>org.springframework.kafka</groupId><artifactId>spring-kafka-test</artifactId><scope>test</scope></dependency>
+    <dependency><groupId>org.elasticmq</groupId><artifactId>elasticmq-rest-sqs_2.13</artifactId><version>1.6.11</version><scope>test</scope></dependency>
+    <dependency><groupId>org.apache.activemq</groupId><artifactId>artemis-jakarta-server</artifactId><scope>test</scope></dependency>
+    -->
+  </dependencies>
+  <build>
+<plugins>
+<plugin>
+  <groupId>org.apache.maven.plugins</groupId>
+  <artifactId>maven-surefire-plugin</artifactId>
+  <configuration>
+    <excludedGroups>component,contract</excludedGroups>
+    <skipTests>${skipUnitTests}</skipTests>
+  </configuration>
+</plugin>
+<plugin>
+  <groupId>org.apache.maven.plugins</groupId>
+  <artifactId>maven-failsafe-plugin</artifactId>
+  <!-- Spring Boot's parent pom sets classesDirectory already, so under it this line changes nothing. An app that
+       imports the Boot BOM instead of inheriting spring-boot-starter-parent needs it: otherwise Failsafe puts the
+       repackaged jar on the classpath, and every component and contract test fails with ClassNotFoundException
+       for the app's own classes. Such an app also names the version of each plugin itself. -->
+  <configuration>
+    <classesDirectory>${project.build.outputDirectory}</classesDirectory>
+  </configuration>
+  <executions>
+    <execution>
+      <id>default</id>
+      <phase>none</phase>
+    </execution>
+    <!-- An app with existing *IT tests that are neither component nor contract, such as a @DataJpaTest slice
+         test, keeps them running and unreported. Use this in place of the execution above:
+    <execution>
+      <id>default</id>
+      <configuration>
+        <excludedGroups>component,contract</excludedGroups>
+        <excludes><exclude>**/Run*IT.java</exclude></excludes>
+      </configuration>
+    </execution>
+    -->
+    <execution>
+      <id>component-tests</id>
+      <goals><goal>integration-test</goal><goal>verify</goal></goals>
+      <configuration>
+        <groups>component</groups>
+        <skipTests>${skipComponentTests}</skipTests>
+        <includes>
+          <include>**/*Test.java</include>
+          <include>**/*Tests.java</include>
+          <include>**/*IT.java</include>
+        </includes>
+        <reportsDirectory>${project.build.directory}/component-reports</reportsDirectory>
+        <summaryFile>${project.build.directory}/component-reports/failsafe-summary.xml</summaryFile>
+      </configuration>
+    </execution>
+    <execution>
+      <id>contract-tests</id>
+      <goals><goal>integration-test</goal><goal>verify</goal></goals>
+      <configuration>
+        <groups>contract</groups>
+        <skipTests>${skipContractTests}</skipTests>
+        <includes>
+          <include>**/*Test.java</include>
+          <include>**/*Tests.java</include>
+          <include>**/*IT.java</include>
+        </includes>
+        <excludes>
+          <exclude>**/Run*IT.java</exclude>
+        </excludes>
+        <reportsDirectory>${project.build.directory}/contract-reports</reportsDirectory>
+        <summaryFile>${project.build.directory}/contract-reports/failsafe-summary.xml</summaryFile>
+      </configuration>
+    </execution>
+  </executions>
+</plugin>
+<!--
+  JaCoCo, only if the app already uses it. The agent is started once, by prepare-agent, which puts it in the
+  argLine property, and both Surefire and Failsafe pick that property up. If the app sets its own <argLine> on
+  either plugin (a time zone, a profile), it must start with @{argLine} so the agent is kept; with ${argLine} or
+  without it, the component and contract runs silently stop counting. Add that to the Failsafe <configuration>
+  above (it applies to both executions), and report at verify so the report sees all three runs.
+  The exec file is shared and appended to, so one report covers unit, component and contract tests. Re-check
+  any coverage minimum in the app's pom against that combined report.
+
+<plugin>
+  <groupId>org.jacoco</groupId>
+  <artifactId>jacoco-maven-plugin</artifactId>
+  <version>0.8.12</version>
+  <executions>
+    <execution><id>agent</id><goals><goal>prepare-agent</goal></goals></execution>
+    <execution><id>report</id><phase>verify</phase><goals><goal>report</goal></goals></execution>
+  </executions>
+</plugin>
+
+  and in the maven-failsafe-plugin <configuration>:
+    <argLine>@{argLine} -Duser.timezone=UTC</argLine>
+-->
+</plugins>
+</build>
+</project>
